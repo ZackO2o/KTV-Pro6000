@@ -248,6 +248,8 @@ def normalize_thinking_openai(payload: dict) -> None:
                 changed = True
                 if val is False:
                     payload.setdefault("reasoning_effort", "none")
+                elif val is True:
+                    payload.setdefault("reasoning_effort", "high")
         if not ctk:
             payload.pop("chat_template_kwargs", None)
 
@@ -256,18 +258,26 @@ def normalize_thinking_openai(payload: dict) -> None:
         changed = True
         if val is False:
             payload.setdefault("reasoning_effort", "none")
+        elif val is True:
+            payload.setdefault("reasoning_effort", "high")
 
     if "thinking" in payload:
         tval = payload.pop("thinking")
         changed = True
-        if tval is False or (isinstance(tval, dict) and tval.get("type") == "disabled"):
+        if tval is False or (isinstance(tval, dict) and str(tval.get("type", "")).lower() in ("disabled", "off", "none")):
             payload.setdefault("reasoning_effort", "none")
+        elif tval is True:
+            payload.setdefault("reasoning_effort", "high")
+        elif isinstance(tval, dict) and str(tval.get("type", "")).lower() in ("enabled", "adaptive", "on", "true"):
+            payload.setdefault("reasoning_effort", "high")
+            if isinstance(tval.get("budget_tokens"), (int, float)) and "max_thinking_tokens" not in payload:
+                payload["max_thinking_tokens"] = max(0, int(tval["budget_tokens"]))
 
     if "reasoning_effort" in payload:
         re_val = payload["reasoning_effort"]
         num_val = None
         if isinstance(re_val, bool):
-            payload["reasoning_effort"] = "medium" if re_val else "none"
+            payload["reasoning_effort"] = "high" if re_val else "none"
             changed = True
         elif isinstance(re_val, (int, float)):
             num_val = int(re_val)
@@ -278,7 +288,7 @@ def normalize_thinking_openai(payload: dict) -> None:
                 changed = True
             elif low.isdigit():
                 num_val = int(low)
-            elif low not in ("none", "low", "medium", "high"):
+            elif low not in ("none", "minimal", "low", "medium", "high", "xhigh", "max"):
                 payload.pop("reasoning_effort", None)
                 changed = True
         if num_val is not None:
@@ -847,18 +857,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
-    def _check_backend_alive(self) -> bool:
+    def _fetch_backend_health(self) -> tuple[bool, dict]:
         try:
             conn = self._backend_conn(timeout=2)
             try:
-                conn.request("GET", "/v1/models")
+                conn.request("GET", "/health")
                 resp = conn.getresponse()
-                resp.read()
-                return resp.status == 200
+                raw = resp.read().decode("utf-8", "replace")
+                if resp.status == 200:
+                    try:
+                        data = json.loads(raw)
+                        if isinstance(data, dict):
+                            return True, data
+                    except Exception:
+                        pass
+                    return True, {}
+                return False, {}
             finally:
                 conn.close()
         except Exception:
-            return False
+            return False, {}
+
+    def _check_backend_alive(self) -> bool:
+        alive, _ = self._fetch_backend_health()
+        return alive
 
     def do_HEAD(self):
         if self.path == "/health":
@@ -878,8 +900,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._send_json(200, snap)
             return
         if self.path == "/health":
-            alive = self._check_backend_alive()
-            self._send_json(200 if alive else 503, {"status": "ok" if alive else "degraded", "backend_alive": alive, "gateway": "ktv-gateway"})
+            alive, bhealth = self._fetch_backend_health()
+            out = dict(bhealth)
+            out["status"] = "ok" if alive else "degraded"
+            out["backend_alive"] = alive
+            out["gateway"] = "ktv-gateway"
+            self._send_json(200 if alive else 503, out)
             return
         self._proxy_passthrough("GET")
 
