@@ -1,0 +1,13 @@
+[package]
+name = "ktv-bench"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ktv-core = { path = "../ktv-core" }
+ktv-tier = { path = "../ktv-tier" }
+ktv-kv = { path = "../ktv-kv" }
+ktv-engram = { path = "../ktv-engram" }
+ktv-spec = { path = "../ktv-spec" }
+ktv-lora = { path = "../ktv-lora" }
+ktv-model-ds41 = { path = "../ktv-model-ds41" }

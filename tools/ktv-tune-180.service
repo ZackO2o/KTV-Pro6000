@@ -1,0 +1,11 @@
+[Unit]
+Description=KTV Workstation 180 Hardware Tuning (RTX PRO 6000 325W + 9950X3D performance + C3=off)
+After=nvidia-persistenced.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/srv/ktv/tools/sys_tune_180.sh
+
+[Install]
+WantedBy=multi-user.target

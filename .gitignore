@@ -1,0 +1,16 @@
+/target/
+csrc/build/
+**/*.o
+**/*.a
+**/*.so
+*.bin
+*.log
+*.safetensors
+*.pt
+*.gguf
+__pycache__/
+*.pyc
+.env
+*token*
+*.pem
+*.key

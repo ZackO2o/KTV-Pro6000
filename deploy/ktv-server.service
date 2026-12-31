@@ -1,0 +1,43 @@
+[Unit]
+Description=KTV v8.0 Self-Developed Dual-GPU Blackwell SM120 All-VRAM 384/384 Engine (DeepSeek-V4.1-Flash-1214-DERISKED KTV-VQ4D-10bA, :8009)
+After=network-online.target local-fs.target pcie-acs-disable.service gpu-perf-tune.service
+Wants=network-online.target pcie-acs-disable.service gpu-perf-tune.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/srv/ktv
+LimitNOFILE=65536
+LimitMEMLOCK=infinity
+OOMScoreAdjust=-500
+Environment=KTV_DUAL_GPU=1
+Environment=KTV_DUAL_GPU_P2P=1
+Environment=KTV_VQ4D_DIR=/var/cache/ktv_vq4d
+Environment=KTV_GPU0_SLOTS=182
+Environment=KTV_TP2_DENSE=1
+Environment=KTV_TP2_ATTN=1
+Environment=KTV_ZEN5_COLD=0
+Environment=KTV_ENGRAM_ROWS=200000000
+Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+ExecStartPre=/usr/local/sbin/disable-pcie-acs.sh
+ExecStartPre=/usr/bin/python3 /usr/local/sbin/gpu-perf-tune.py
+ExecStart=/srv/ktv/target/release/ktv-server \
+  --model /data/models/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
+  --load-weights \
+  --vram-slots 384 \
+  --max-seq 1048576 \
+  --fastboot-dir /var/cache/ktv_fastboot \
+  --kvstore-dir /var/cache/ktv_kvstore \
+  --kvstore-gb 64 \
+  --listen 127.0.0.1:8009
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+StandardOutput=append:/var/log/ktv-server.log
+StandardError=append:/var/log/ktv-server.log
+
+[Install]
+WantedBy=multi-user.target

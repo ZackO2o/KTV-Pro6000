@@ -1,0 +1,7 @@
+[package]
+name = "ktv-spec"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ktv-core = { path = "../ktv-core" }
