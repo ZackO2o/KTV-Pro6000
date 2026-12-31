@@ -193,6 +193,12 @@ extern "C" {
     fn ktv_rt_slot_free(rt: *mut KtvRuntimeHandle, slot_id: c_int);
     fn ktv_rt_slot_reset(rt: *mut KtvRuntimeHandle, slot_id: c_int);
     fn ktv_rt_kv_pool_free_tokens(rt: *mut KtvRuntimeHandle) -> usize;
+    fn ktv_rt_trim_vram_pools(rt: *mut KtvRuntimeHandle);
+    fn ktv_rt_get_vram_free_mib(
+        rt: *mut KtvRuntimeHandle,
+        out_gpu0_mib: *mut usize,
+        out_gpu1_mib: *mut usize,
+    );
     fn ktv_rt_set_hot_plan(
         rt: *mut KtvRuntimeHandle,
         layer: c_int,
@@ -2678,8 +2684,30 @@ extern "C" fn engram_async_wait_cb(
     }
 }
 
-const TIER_L2_RAM_CAP_BYTES: usize = 4 * 1024 * 1024 * 1024; /* 4 GiB max DDR5 L2 staging (safe on 180's 22 GiB free RAM!) */
-const TIER_L1_MAX_PINS: usize = 28; /* Up to 28 simultaneous VRAM COW dual-anchors (out of MAX_COW_PINS=32) */
+const TIER_L2_RAM_MIN_BYTES: usize = 4 * 1024 * 1024 * 1024;  /* 4 GiB floor on small-RAM hosts */
+const TIER_L1_MAX_PINS: usize = 16; /* Up to 16 hot VRAM COW dual-anchors (86 MiB SWA); #17+ flow into 57 GiB DDR5 L2! */
+
+fn compute_default_l2_ram_cap_bytes() -> usize {
+    if let Ok(s) = std::env::var("KTV_L2_RAM_GB") {
+        if let Ok(gb) = s.trim().parse::<usize>() {
+            return gb.clamp(1, 128) * 1024 * 1024 * 1024;
+        }
+    }
+    if let Ok(txt) = std::fs::read_to_string("/proc/meminfo") {
+        for line in txt.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                if let Some(kb) = rest.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()) {
+                    let avail_b = (kb as usize).saturating_mul(1024);
+                    let reserve_b = 48 * 1024 * 1024 * 1024; /* Always preserve >=48 GiB free host RAM */
+                    let dyn_b = avail_b.saturating_sub(reserve_b) / 3;
+                    let gib = (dyn_b / (1024 * 1024 * 1024)).clamp(4, 64);
+                    return gib * 1024 * 1024 * 1024;
+                }
+            }
+        }
+    }
+    TIER_L2_RAM_MIN_BYTES
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TierKvStats {
@@ -2739,6 +2767,7 @@ pub struct KtvLoadedRuntime {
     pub vision_last_used: Option<Instant>,
     radix_cache: Vec<RadixSnapshotEntry>,
     radix_clock: u64,
+    l2_ram_cap_bytes: usize,
     nvme_kvstore: Option<NvmeKvStore>,
     tier_l1_hits: u64,
     tier_l2_hits: u64,
@@ -3253,6 +3282,7 @@ impl KtvLoadedRuntime {
             vision_last_used: None,
             radix_cache: Vec::new(),
             radix_clock: 0,
+            l2_ram_cap_bytes: compute_default_l2_ram_cap_bytes(),
             nvme_kvstore: None,
             tier_l1_hits: 0,
             tier_l2_hits: 0,
@@ -3495,6 +3525,21 @@ impl KtvLoadedRuntime {
         self.vision_cache_bytes
     }
 
+    pub fn l2_ram_cap_bytes(&self) -> usize {
+        self.l2_ram_cap_bytes
+    }
+
+    pub fn trim_vram_pools(&mut self) {
+        unsafe { ktv_rt_trim_vram_pools(self.handle) };
+    }
+
+    pub fn vram_free_mib(&self) -> (usize, usize) {
+        let mut g0: usize = 0;
+        let mut g1: usize = 0;
+        unsafe { ktv_rt_get_vram_free_mib(self.handle, &mut g0, &mut g1) };
+        (g0, g1)
+    }
+
     /// KTV v5.0 TierKV: Mount persistent SHA-256/HMAC authenticated L3 NVMe KV store and re-hydrate index!
     pub fn enable_nvme_kvstore(&mut self, dir: &Path, max_gb: u64, kv_salt: u64) -> io::Result<usize> {
         let mut fp = 0x517cc1b727220a95u64;
@@ -3523,11 +3568,12 @@ impl KtvLoadedRuntime {
         }
         self.nvme_kvstore = Some(store);
         println!(
-            "[KTV-TierKV] L3 NVMe KV store mounted at {} (cap={} GiB | recovered={} sessions, {:.1} MiB | L2 RAM cap=4 GiB)",
+            "[KTV-TierKV] L3 NVMe KV store mounted at {} (cap={} GiB | recovered={} sessions, {:.1} MiB | L2 DDR5 cap={:.1} GiB)",
             dir.display(),
             max_gb.max(1),
             n_rec,
             rec_bytes as f64 / (1024.0 * 1024.0),
+            self.l2_ram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
         );
         Ok(n_rec)
     }
@@ -3543,6 +3589,48 @@ impl KtvLoadedRuntime {
             _ => true,
         });
         freed_bytes
+    }
+
+    /// KTV v9.7 Smooth Drain-State L2 Shedding: evicts lowest-value L2 RAM entries down to `target_bytes`!
+    pub fn shed_l2_ram_to_target(&mut self, target_bytes: usize) -> usize {
+        let mut freed = 0usize;
+        loop {
+            let l2_bytes: usize = self.radix_cache.iter().map(|e| match &e.tier {
+                KvTier::Ram { data, .. } => data.len(),
+                _ => 0,
+            }).sum();
+            if l2_bytes <= target_bytes {
+                break;
+            }
+            let now = self.radix_clock;
+            let victim = self
+                .radix_cache
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| matches!(e.tier, KvTier::Ram { .. }))
+                .min_by(|(_, a), (_, b)| {
+                    let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
+                    let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(i, _)| i);
+            let Some(idx) = victim else { break };
+            let old_tier = std::mem::replace(
+                &mut self.radix_cache[idx].tier,
+                KvTier::Ram { data: Vec::new(), nvme_mirror: None },
+            );
+            if let KvTier::Ram { data: payload, nvme_mirror } = old_tier {
+                let plen = payload.len();
+                freed += plen;
+                if let Some(fid) = nvme_mirror {
+                    self.radix_cache[idx].tier = KvTier::Nvme { file_id: fid, payload_bytes: plen };
+                    self.tier_demotions_l2_l3 += 1;
+                } else {
+                    self.radix_cache.remove(idx);
+                }
+            }
+        }
+        freed
     }
 
     pub fn tier_kv_stats(&self) -> TierKvStats {
@@ -3753,13 +3841,13 @@ impl KtvLoadedRuntime {
         true
     }
 
-    /// Enforce 4 GiB L2 DDR5 cap by asynchronously flushing lowest-value L2 entries to L3 NVMe!
+    /// Enforce dynamic L2 DDR5 cap by asynchronously flushing lowest-value L2 entries to L3 NVMe!
     fn enforce_l2_budget(&mut self) {
         loop {
             let (l2_cnt, l2_bytes) = self.radix_cache.iter().fold((0usize, 0usize), |(c, b), e| {
                 if let KvTier::Ram { data, .. } = &e.tier { (c + 1, b + data.len()) } else { (c, b) }
             });
-            if l2_bytes <= TIER_L2_RAM_CAP_BYTES && l2_cnt <= 64 {
+            if l2_bytes <= self.l2_ram_cap_bytes && l2_cnt <= 512 {
                 break;
             }
             let now = self.radix_clock;
@@ -3963,7 +4051,7 @@ impl KtvLoadedRuntime {
                             self.radix_cache[si].hit_count = self.radix_cache[si].hit_count.saturating_add(1);
                             self.tier_l3_hits += 1;
                             // Warm-promote hot L3 entry into L2 RAM (retaining nvme_mirror so no re-write needed!)
-                            if payload.len() <= TIER_L2_RAM_CAP_BYTES / 2 {
+                            if payload.len() <= self.l2_ram_cap_bytes / 2 {
                                 self.radix_cache[si].tier = KvTier::Ram { data: payload, nvme_mirror: Some(fid) };
                                 self.enforce_l2_budget();
                             }
@@ -4256,6 +4344,14 @@ impl KtvLoadedRuntime {
         let mut out_ms = 0.0;
         let mut out_tps = 0.0;
 
+        if self.vision_loaded && packed_toks.len() >= 4096 {
+            if unsafe { ktv_rt_unload_vision(self.handle) } == 0 {
+                self.vision_loaded = false;
+                self.vision_last_used = None;
+                println!("[KTV-Vision] Auto-unloaded ViT before GiantMultiSlot S={} (+925.6 MiB VRAM reclaimed!)", packed_toks.len());
+            }
+        }
+
         let rc = if let Some(eng) = &mut self.engram {
             let mut ctx = MultiEngramCtx {
                 eng,
@@ -4370,6 +4466,13 @@ impl KtvLoadedRuntime {
         };
         if giant_end > *offset + MAX_PREFILL_CHUNK {
             let sub_len = (giant_end - *offset) & !1;
+            if self.vision_loaded && sub_len >= 4096 {
+                if unsafe { ktv_rt_unload_vision(self.handle) } == 0 {
+                    self.vision_loaded = false;
+                    self.vision_last_used = None;
+                    println!("[KTV-Vision] Auto-unloaded ViT before ChunkGiant S={sub_len} (+925.6 MiB VRAM reclaimed!)");
+                }
+            }
             let (sp1, sp14) = if let Some(eng) = &mut self.engram {
                 eng.fetch_pair_vl(prompt_ids, image_mask.as_deref(), *offset, sub_len, &mut eng_l1_buf, &mut eng_l14_buf);
                 (eng_l1_buf.as_ptr(), eng_l14_buf.as_ptr())

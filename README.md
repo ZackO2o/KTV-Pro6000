@@ -41,7 +41,7 @@ Running a **763B frontier MoE model** (`DeepSeek-V4.1-Flash-1214`, 40 layers × 
 >   - **20×M CTA `uint4` BAR1 Direct P2P + Clean GEMM-Only SM120 PDL**: Zero-driver GPU-to-GPU BAR1 reductions at 100% SM occupancy (`188 SMs`) drive decode step latency down to **`8.4 ms` (`M=2`) / `8.8 ms` (`M=3`) / `9.4 ms` (`M=4`)**.
 > - **Record High Concurrency (`C=16` Peak `2,171.1 tok/s`)**: Zero-CPU-sync Slice-16 FP8-codebook MoE + TP=2 full symmetric Attention/Shared FFN delivers **`713.7 tok/s` (`C=4`)**, **`1,402.9 tok/s` (`C=8`)**, **`1,811.5 tok/s` (`C=12`)**, and **`1,813.5 – 2,171.1 tok/s` (`C=16`)**.
 > - **Record 32K All-40L Prefill (`20,912.9 tok/s` Engine / `19,235.6 tok/s` E2E)**: Double-buffered BF16 FlashMLA upgraded with hardware **`MUFU.EX2` (`exp2f`)** (`L5_1k attn = 0.35 ms`, `gpu_p1 < 1,000 ms`) + 8-warp VQ4D MXFP8 unpack (`gpu_p2 = 553–565 ms`), with **`100%` exact 32K needle recall**.
-> - **Enterprise Agent & Production Hardening**: Built-in **OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`)** support, **KTV-ThinkGov v2** (effort-stratified + 128K/256K auto down-tier thinking budgets), **zero-regex primitive-period Cross-Turn Tool Loop Guard** (`p=1..=6` with KV-cache-preserving Stage-1 Pivot), **DSML whitelist & zero-leak FSM**, **lazy 32L ViT (`0.13s` load, exact `IMAGE_TOKEN_ID` Engram n-gram boundary)**, and **3-Tier KV (`L1 VRAM COW + L2 RAM + L3 64 GiB NVMe KTVKV01`)**.
+> - **Enterprise Agent & Production Hardening**: Built-in **OpenAI (`/v1/chat/completions`, `/v1/responses`) + Anthropic (`/v1/messages`)** support, **KTV-ThinkGov v2** (effort-stratified + 128K/256K auto down-tier thinking budgets), **zero-regex primitive-period Cross-Turn Tool Loop Guard** (`p=1..=6` with KV-cache-preserving Stage-1 Pivot), **DSML whitelist & zero-leak FSM**, **lazy 32L ViT (`0.13s` load, exact `IMAGE_TOKEN_ID` Engram n-gram boundary)**, **Zero-VRAM on-the-fly FP64-reduced hardware `sincosf` RoPE** (`+1.00 GiB` GDDR7 reclaimed), **6-layer Anti-OOM Shield** (decode-time KV page guard, on-demand CUDA graph eviction, idle MemPool auto-trim, live `/health` VRAM telemetry), and **3-Tier KV (`1.67M` L1 VRAM COW + auto-scaled `57 GiB / ~68M` L2 DDR5-6000 + `64 GiB / ~76M` L3 NVMe `KTVKV01` = `~146M` tokens)**.
 
 ---
 
@@ -90,11 +90,11 @@ Every release binary must pass **100% of automated Rust unit tests (`12/12`)** a
 
 | Component | Verified Reference Specification | Role in KTV-Pro6000 |
 | :--- | :--- | :--- |
-| **GPUs** | **2× NVIDIA RTX PRO 6000 Blackwell Max-Q** (`sm_120a`, `188 SMs`, `95.03 GiB GDDR7` each, `1,800 GB/s/card`, `325W`) | All-VRAM `384/384` VQ4D experts (`182 + 202`), TP=2 Attention/Shared FFN, D-Spark `128/128`, 1.06M Paged FP4 KV |
+| **GPUs** | **2× NVIDIA RTX PRO 6000 Blackwell Max-Q** (`sm_120a`, `188 SMs`, `95.03 GiB GDDR7` each, `1,800 GB/s/card`, `325W`) | All-VRAM `384/384` VQ4D experts (`182 + 202`), TP=2 Attention/Shared FFN, D-Spark `128/128`, `1.67M` L1 Paged FP4 KV (`KTV_KV_POOL_PAGES` tunable) |
 | **GPU Interconnect** | **PCIe 5.0 ×8 / ×8 Direct BAR1 P2P** (`28.64 GB/s` bidirectional, ACS disabled) | Zero-driver `20×M` CTA `uint4` BAR1 direct reductions & full-duplex 3-stream prefill pipe |
 | **CPU** | **AMD Ryzen 9 9950X3D** (Zen 5, 16C / 32T, Dual-CCD) | Pure-Rust scheduler, BPE tokenizer, parallel Engram PTE & `io_uring` engine |
-| **System Memory** | **256 GiB DDR5-6000** | `200M`-row S3-FIFO FP8 Engram hot cache, L2 4 GiB KV tier, pinned DMA staging |
-| **Storage** | **PCIe 4.0 / 5.0 NVMe SSDs** | 189 GiB L1/L14 Engram tables (`O_DIRECT`), `KTVFB004` FastBoot (`23.9s` cold start), L3 64 GiB `KTVKV01` |
+| **System Memory** | **256 GiB DDR5-6000** | `200M`-row S3-FIFO FP8 Engram hot cache, auto-scaled `57 GiB` (`~68M` tok) L2 DDR5 KV tier (`KTV_L2_RAM_GB`), pinned DMA staging |
+| **Storage** | **PCIe 4.0 / 5.0 NVMe SSDs** | 189 GiB L1/L14 Engram tables (`O_DIRECT`), `KTVFB004` FastBoot (`23.0s` cold start), L3 64 GiB (`~76M` tok) `KTVKV01` |
 | **Software Stack** | **Ubuntu Linux · CUDA `13.5` · `g++-14` · Rust `2021` (`release`, `lto=thin`)** | Zero Python/PyTorch in inference core; single static-linked `ktv-server` binary |
 
 ---

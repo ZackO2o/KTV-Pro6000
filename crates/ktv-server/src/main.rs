@@ -432,6 +432,9 @@ struct EngineTelemetry {
     tier_l3_hits: AtomicU64,
     tier_demotions_l1_l2: AtomicU64,
     tier_demotions_l2_l3: AtomicU64,
+    tier_l2_cap_bytes: AtomicUsize,
+    gpu0_free_mib: AtomicUsize,
+    gpu1_free_mib: AtomicUsize,
 }
 
 impl EngineTelemetry {
@@ -458,6 +461,9 @@ impl EngineTelemetry {
             tier_l3_hits: AtomicU64::new(0),
             tier_demotions_l1_l2: AtomicU64::new(0),
             tier_demotions_l2_l3: AtomicU64::new(0),
+            tier_l2_cap_bytes: AtomicUsize::new(0),
+            gpu0_free_mib: AtomicUsize::new(0),
+            gpu1_free_mib: AtomicUsize::new(0),
         }
     }
 }
@@ -1357,6 +1363,10 @@ fn spawn_continuous_batch_engine(
             telemetry.max_slots.store(max_slots, Ordering::Relaxed);
             telemetry.kv_pool_total_tokens.store(total_kv_toks, Ordering::Relaxed);
             telemetry.kv_pool_free_tokens.store(total_kv_toks, Ordering::Relaxed);
+            telemetry.tier_l2_cap_bytes.store(rt.l2_ram_cap_bytes(), Ordering::Relaxed);
+            let (g0_f, g1_f) = rt.vram_free_mib();
+            telemetry.gpu0_free_mib.store(g0_f, Ordering::Relaxed);
+            telemetry.gpu1_free_mib.store(g1_f, Ordering::Relaxed);
             let mut active: Vec<ActiveSlot> = Vec::with_capacity(max_slots);
             let mut prefilling: VecDeque<PrefillingSlot> = VecDeque::new();
             let mut parked_followers: Vec<(i32, ChatJob)> = Vec::new();
@@ -1365,6 +1375,8 @@ fn spawn_continuous_batch_engine(
             let mut spec_mem = KtvSpecMem::new();
             let mut global_hit_ema: f64 = 80.0;
             let mut incident_seq: u64 = 1;
+            let mut vram_pools_trimmed = true;
+            let mut vram_poll_tick: u64 = 0;
 
             loop {
                 heartbeat.store(unix_ts(), Ordering::Release);
@@ -1387,6 +1399,12 @@ fn spawn_continuous_batch_engine(
                 telemetry.tier_l3_hits.store(tkv.l3_hits, Ordering::Relaxed);
                 telemetry.tier_demotions_l1_l2.store(tkv.demotions_l1_to_l2, Ordering::Relaxed);
                 telemetry.tier_demotions_l2_l3.store(tkv.demotions_l2_to_l3, Ordering::Relaxed);
+                vram_poll_tick = vram_poll_tick.wrapping_add(1);
+                if (active.is_empty() && prefilling.is_empty()) || (vram_poll_tick & 31) == 0 {
+                    let (g0_f, g1_f) = rt.vram_free_mib();
+                    telemetry.gpu0_free_mib.store(g0_f, Ordering::Relaxed);
+                    telemetry.gpu1_free_mib.store(g1_f, Ordering::Relaxed);
+                }
 
                 // Prune any client-cancelled jobs before admitting or running GPU work (<0.25s reclaim!)
                 waiting.retain(|j| !j.cancel.load(Ordering::Acquire));
@@ -1421,30 +1439,37 @@ fn spawn_continuous_batch_engine(
                 }
 
                 // 1. Drain incoming commands (blocking when completely idle -> 0% CPU usage!)
-                //    KTV v6.0: While idle with Vision loaded, wake after 60s to auto-unload ViT (+925.6 MiB VRAM).
+                //    KTV v9.7: Auto-trim idle CUDA MemPools after 10s + auto-unload idle ViT after 30s (+925.6 MiB)!
                 let _ = update_mem_pressure_guard();
                 if active.is_empty() && prefilling.is_empty() && waiting.is_empty() && admin_queue.is_empty() {
                     busy_flag.store(false, Ordering::Release);
                     if rt.vision_loaded {
-                        rt.unload_vision_if_idle(60);
+                        rt.unload_vision_if_idle(30);
                     }
-                    if rt.vision_loaded {
-                        match rx.recv_timeout(std::time::Duration::from_secs(60)) {
-                            Ok(EngineCommand::SubmitChat(j)) => waiting.push_back(j),
-                            Ok(cmd) => admin_queue.push_back(cmd),
+                    if rt.vision_loaded || !vram_pools_trimmed {
+                        let wait_secs = if !vram_pools_trimmed { 10 } else { 30 };
+                        match rx.recv_timeout(std::time::Duration::from_secs(wait_secs)) {
+                            Ok(EngineCommand::SubmitChat(j)) => { vram_pools_trimmed = false; waiting.push_back(j); }
+                            Ok(cmd) => { vram_pools_trimmed = false; admin_queue.push_back(cmd); }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                rt.unload_vision_if_idle(60);
+                                if !vram_pools_trimmed {
+                                    rt.trim_vram_pools();
+                                    vram_pools_trimmed = true;
+                                }
+                                rt.unload_vision_if_idle(30);
                                 continue;
                             }
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                     } else {
                         match rx.recv() {
-                            Ok(EngineCommand::SubmitChat(j)) => waiting.push_back(j),
-                            Ok(cmd) => admin_queue.push_back(cmd),
+                            Ok(EngineCommand::SubmitChat(j)) => { vram_pools_trimmed = false; waiting.push_back(j); }
+                            Ok(cmd) => { vram_pools_trimmed = false; admin_queue.push_back(cmd); }
                             Err(_) => break,
                         }
                     }
+                } else {
+                    vram_pools_trimmed = false;
                 }
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
@@ -1481,11 +1506,20 @@ fn spawn_continuous_batch_engine(
                 }
 
                 let tick_t0 = Instant::now();
-                /* Wave 14C: Periodic Host RAM 5-State OOM Pressure Check & Critical L2 Shedding */
-                if update_mem_pressure_guard() >= 4 {
+                /* Wave 14C + v9.7: Periodic Host RAM 5-State OOM Pressure Check (Smooth Drain + Critical L2 Shedding) */
+                let mp_now = update_mem_pressure_guard();
+                if mp_now >= 4 {
                     let shed = rt.shed_l2_ram_prefix_cache();
                     if shed > 0 {
                         eprintln!("[KTV-OOMGuard] Critical RAM -> shed {:.1} MiB L2 RAM prefix cache!", shed as f64 / (1024.0 * 1024.0));
+                    }
+                } else if mp_now == 3 {
+                    let cur_l2 = rt.tier_kv_stats().l2_bytes;
+                    if cur_l2 > 256 * 1024 * 1024 {
+                        let shed = rt.shed_l2_ram_to_target(cur_l2 / 2);
+                        if shed > 0 {
+                            eprintln!("[KTV-OOMGuard] Drain RAM -> trimmed {:.1} MiB L2 RAM prefix cache!", shed as f64 / (1024.0 * 1024.0));
+                        }
                     }
                 }
 
@@ -1907,6 +1941,8 @@ fn spawn_continuous_batch_engine(
                 }
 
                 // 4. Execute ONE Decode Tick:
+                //    KTV v9.7 Decode-Time KV Page Guard: ensure active slots never hit rc=-6 when crossing 16-tok page boundaries!
+                rt.ensure_kv_headroom(active.len() * 128 + 2048);
                 //    - C == 1: Per-Slot EMA Governor (2..10, Cascaded 2-Round D-Spark!) + Leviathan TVD=0 + SAM!
                 //    - C >= 2: TRUE LIVE CONTINUOUS BATCHING (ktv_rt_decode_multi_slot_spec) + EMA Governor!
                 if active.len() == 1 {
@@ -5728,11 +5764,14 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             let l3_h = t.tier_l3_hits.load(Ordering::Relaxed);
             let dem12 = t.tier_demotions_l1_l2.load(Ordering::Relaxed);
             let dem23 = t.tier_demotions_l2_l3.load(Ordering::Relaxed);
+            let l2_cap_mib = t.tier_l2_cap_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+            let g0_free = t.gpu0_free_mib.load(Ordering::Relaxed);
+            let g1_free = t.gpu1_free_mib.load(Ordering::Relaxed);
             let mp_lvl = MEM_PRESSURE_LEVEL.load(Ordering::Relaxed);
             let mp_name = mem_pressure_name(mp_lvl);
             let ram_avail = MEM_AVAIL_MIB.load(Ordering::Relaxed);
             let extra = format!(
-                ",\"vision_enabled\":true,\"max_slots\":{max_slots},\"max_output_tokens\":{MAX_OUTPUT_TOKENS},\"build\":{},\"active_requests\":{},\"prefilling_slots\":{prefilling},\"waiting_requests\":{},\"inflight_requests\":{inflight},\"total_requests\":{total_reqs},\"kv_pool_total_tokens\":{total_kv},\"kv_pool_free_tokens\":{free_kv},\"kv_pool_used_tokens\":{used_kv},\"kv_pool_total_pages\":{},\"kv_pool_used_pages\":{},\"cow_pinned_pages\":{cow_pages},\"prefix_cache_hits\":{cache_hits},\"prefix_tokens_saved\":{tokens_saved},\"kv_tier\":{{\"l1_entries\":{l1_e},\"l2_entries\":{l2_e},\"l2_mib\":{l2_mib:.1},\"l3_entries\":{l3_e},\"l3_mib\":{l3_mib:.1},\"l1_hits\":{l1_h},\"l2_hits\":{l2_h},\"l3_hits\":{l3_h},\"demotions_l1_l2\":{dem12},\"demotions_l2_l3\":{dem23}}},\"mem_pressure\":\"{mp_name}\",\"ram_avail_mib\":{ram_avail},\"loop_breaks\":{loop_breaks},\"thinking_forced_closes\":{think_closes},\"watchdog_total_trips\":{wd_trips}}}",
+                ",\"vision_enabled\":true,\"max_slots\":{max_slots},\"max_output_tokens\":{MAX_OUTPUT_TOKENS},\"build\":{},\"active_requests\":{},\"prefilling_slots\":{prefilling},\"waiting_requests\":{},\"inflight_requests\":{inflight},\"total_requests\":{total_reqs},\"kv_pool_total_tokens\":{total_kv},\"kv_pool_free_tokens\":{free_kv},\"kv_pool_used_tokens\":{used_kv},\"kv_pool_total_pages\":{},\"kv_pool_used_pages\":{},\"cow_pinned_pages\":{cow_pages},\"prefix_cache_hits\":{cache_hits},\"prefix_tokens_saved\":{tokens_saved},\"kv_tier\":{{\"l1_entries\":{l1_e},\"l2_entries\":{l2_e},\"l2_mib\":{l2_mib:.1},\"l2_cap_mib\":{l2_cap_mib:.1},\"l3_entries\":{l3_e},\"l3_mib\":{l3_mib:.1},\"l1_hits\":{l1_h},\"l2_hits\":{l2_h},\"l3_hits\":{l3_h},\"demotions_l1_l2\":{dem12},\"demotions_l2_l3\":{dem23}}},\"gpu0_free_mib\":{g0_free},\"gpu1_free_mib\":{g1_free},\"mem_pressure\":\"{mp_name}\",\"ram_avail_mib\":{ram_avail},\"loop_breaks\":{loop_breaks},\"thinking_forced_closes\":{think_closes},\"watchdog_total_trips\":{wd_trips}}}",
                 state.build_info_json,
                 active + prefilling,
                 waiting + parked,
@@ -5792,10 +5831,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             let l1_h = t.tier_l1_hits.load(Ordering::Relaxed);
             let l2_h = t.tier_l2_hits.load(Ordering::Relaxed);
             let l3_h = t.tier_l3_hits.load(Ordering::Relaxed);
+            let g0_free = t.gpu0_free_mib.load(Ordering::Relaxed);
+            let g1_free = t.gpu1_free_mib.load(Ordering::Relaxed);
             let prom = format!(
-                "# TYPE ktv_model_ready gauge\nktv_model_ready {}\n# TYPE ktv_runtime_loaded gauge\nktv_runtime_loaded {}\nktv_inflight_requests {}\nktv_active_slots {}\nktv_prefilling_slots {}\nktv_waiting_requests {}\nktv_max_slots {}\nktv_kv_pool_free_tokens {}\nktv_cow_pinned_pages {}\nktv_vision_cache_bytes {}\nktv_max_seq_len {}\nktv_kv_tier_l1_entries {}\nktv_kv_tier_l2_entries {}\nktv_kv_tier_l2_bytes {}\nktv_kv_tier_l3_entries {}\nktv_kv_tier_l3_bytes {}\n# TYPE ktv_total_requests counter\nktv_total_requests {}\n# TYPE ktv_prompt_tokens_total counter\nktv_prompt_tokens_total {}\n# TYPE ktv_generation_tokens_total counter\nktv_generation_tokens_total {}\nktv_prefix_cache_hits {}\nktv_prefix_tokens_saved {}\nktv_kv_tier_l1_hits {}\nktv_kv_tier_l2_hits {}\nktv_kv_tier_l3_hits {}\nktv_loop_breaks_total {}\nktv_thinking_forced_closes_total {}\nktv_watchdog_trips_total {}\n# TYPE ktv_shards_present gauge\nktv_shards_present {}\nktv_shards_total {}\nktv_exclusive_vram_experts {}\nktv_exclusive_ram_experts {}\n",
+                "# TYPE ktv_model_ready gauge\nktv_model_ready {}\n# TYPE ktv_runtime_loaded gauge\nktv_runtime_loaded {}\nktv_inflight_requests {}\nktv_active_slots {}\nktv_prefilling_slots {}\nktv_waiting_requests {}\nktv_max_slots {}\nktv_kv_pool_free_tokens {}\nktv_cow_pinned_pages {}\nktv_vision_cache_bytes {}\nktv_max_seq_len {}\nktv_kv_tier_l1_entries {}\nktv_kv_tier_l2_entries {}\nktv_kv_tier_l2_bytes {}\nktv_kv_tier_l3_entries {}\nktv_kv_tier_l3_bytes {}\nktv_gpu0_free_mib {}\nktv_gpu1_free_mib {}\n# TYPE ktv_total_requests counter\nktv_total_requests {}\n# TYPE ktv_prompt_tokens_total counter\nktv_prompt_tokens_total {}\n# TYPE ktv_generation_tokens_total counter\nktv_generation_tokens_total {}\nktv_prefix_cache_hits {}\nktv_prefix_tokens_saved {}\nktv_kv_tier_l1_hits {}\nktv_kv_tier_l2_hits {}\nktv_kv_tier_l3_hits {}\nktv_loop_breaks_total {}\nktv_thinking_forced_closes_total {}\nktv_watchdog_trips_total {}\n# TYPE ktv_shards_present gauge\nktv_shards_present {}\nktv_shards_total {}\nktv_exclusive_vram_experts {}\nktv_exclusive_ram_experts {}\n",
                 if state.engine.is_weights_complete() { 1 } else { 0 },
-                loaded, inflight, active_slots, prefilling_slots, waiting_reqs, max_slots, free_kv_toks, cow_pages, vis_bytes, state.max_seq_len, l1_e, l2_e, l2_b, l3_e, l3_b, total_reqs, prompt_toks_tot, gen_toks_tot, cache_hits, tokens_saved, l1_h, l2_h, l3_h, loop_breaks, think_closes, wd_trips, present, total, hot_e, cold_e
+                loaded, inflight, active_slots, prefilling_slots, waiting_reqs, max_slots, free_kv_toks, cow_pages, vis_bytes, state.max_seq_len, l1_e, l2_e, l2_b, l3_e, l3_b, g0_free, g1_free, total_reqs, prompt_toks_tot, gen_toks_tot, cache_hits, tokens_saved, l1_h, l2_h, l3_h, loop_breaks, think_closes, wd_trips, present, total, hot_e, cold_e
             );
             let resp = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prom}",

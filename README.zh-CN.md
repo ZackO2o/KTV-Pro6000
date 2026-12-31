@@ -41,7 +41,7 @@
 >   - **20×M CTA `uint4` BAR1 零驱动直传 + 纯净 GEMM SM120 PDL**：打满 188 SM 跨卡归约占用率，单步解码时延压低至 **`Step M=2: 8.4 ms` · `M=3: 8.8 ms` · `M=4: 9.4 ms`**。
 > - **高并发全面碾压（`C=16` 峰值 `2,171.1 tok/s`）**：零 CPU 同步 Slice-16 FP8 码本 MoE + 全对称 TP=2 Attention / Shared FFN，实现 `C=4` **`713.7`** · `C=8` **`1,402.9`** · `C=12` **`1,842.7`** · `C=16` **`1,813.5 – 2,171.1 tok/s`**。
 > - **32K 全 40 层预填充破 `20.9K tok/s`**：双缓冲 BF16 FlashMLA 全面启用硬件 **`MUFU.EX2` (`exp2f`)** + `__ldg`（`L5_1k attn = 0.35 ms`，`gpu_p1` 跌破 1 秒至 **`994.7 ms`**）+ 8-warp VQ4D 解包（`gpu_p2 = 553–565 ms`），32K 端到端冷预填充达 **`19,235.6 tok/s`（`1,704 ms`）** 且 **`needle = True` 100% 召回**。
-> - **生产级 Agent 护栏与企业特性**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）、JSON Schema 硬约束；内置 **KTV-ThinkGov v2**（分级思考上限 + `128K/256K` 超长上下文自动降档）、**原创零正则本原周期跨轮工具死循环护栏**（`p=1..=6` + 零 Prompt 改写 Stage-1 Pivot `512` 微思考保缓存）、**DSML 白名单零泄漏状态机**、**按需懒加载 32 层 ViT（`0.13s` 秒载 + `IMAGE_TOKEN_ID` 跨图 Engram 边界对齐）** 以及 **三级 KV 池（L1 VRAM COW + L2 RAM + L3 64 GiB NVMe `KTVKV01`）**。
+> - **生产级 Agent 护栏与企业特性**：原生兼容 OpenAI（`/v1/chat/completions`、`/v1/responses`）与 Anthropic（`/v1/messages`）、JSON Schema 硬约束；内置 **KTV-ThinkGov v2**（分级思考上限 + `128K/256K` 超长上下文自动降档）、**原创零正则本原周期跨轮工具死循环护栏**（`p=1..=6` + 零 Prompt 改写 Stage-1 Pivot `512` 微思考保缓存）、**DSML 白名单零泄漏状态机**、**按需懒加载 32 层 ViT（`0.13s` 秒载 + `IMAGE_TOKEN_ID` 跨图 Engram 边界对齐）**、**Zero-VRAM 实时硬件 `sincosf` RoPE**（单双卡合计零成本回收 `+1.00 GiB` GDDR7）、**6 层防 OOM 护盾**（Decode 缺页主动降级、按需图缓存回收、空闲 MemPool 自动释放、`/health` 双卡显存遥测）以及 **三级 KV 池（`1.67M` L1 纯显存 COW + 自动扩容 `57 GiB / ~6,800万` L2 DDR5-6000 + `64 GiB / ~7,600万` L3 NVMe `KTVKV01` = 约 1.46 亿 tokens）**。
 
 ---
 
@@ -90,11 +90,11 @@
 
 | 硬件模块 | 实测工作站规格 | 在 KTV-Pro6000 中的角色 |
 | :--- | :--- | :--- |
-| **计算显卡** | **2× NVIDIA RTX PRO 6000 Blackwell Max-Q**（`sm_120a`，单卡 188 SM、`95.03 GiB GDDR7`、`1,800 GB/s`、`325W`） | All-VRAM `384/384` VQ4D 专家（`182 + 202`）、TP=2 Attention/Shared FFN、D-Spark `128/128`、1.06M Paged FP4 KV |
+| **计算显卡** | **2× NVIDIA RTX PRO 6000 Blackwell Max-Q**（`sm_120a`，单卡 188 SM、`95.03 GiB GDDR7`、`1,800 GB/s`、`325W`） | All-VRAM `384/384` VQ4D 专家（`182 + 202`）、TP=2 Attention/Shared FFN、D-Spark `128/128`、`1.67M` L1 Paged FP4 KV（支持 `KTV_KV_POOL_PAGES` 调节） |
 | **卡间互联** | **PCIe 5.0 ×8 / ×8 BAR1 P2P 直连**（双向 `28.64 GB/s`，关闭 ACS） | 零驱动 `20×M` CTA `uint4` BAR1 归约 + 全双工 3 流预填充流水线 |
 | **处理器** | **AMD Ryzen 9 9950X3D**（Zen 5，16 核 32 线程，双 CCD） | 纯 Rust 调度器、零分配 BPE 分词、并行 Engram PTE 与 `io_uring` 读取 |
-| **系统内存** | **256 GiB DDR5-6000** | `200M` 行 S3-FIFO FP8 Engram 热点缓存、L2 4 GiB KV 缓存、锁页 DMA 暂存 |
-| **高速存储** | **PCIe 4.0 / 5.0 NVMe SSD** | 189 GiB L1/L14 Engram 磁盘表（`O_DIRECT`）、`KTVFB004` 秒启缓存（`23.9s`）、L3 64 GiB `KTVKV01` |
+| **系统内存** | **256 GiB DDR5-6000** | `200M` 行 S3-FIFO FP8 Engram 热点缓存、自动扩容 `57 GiB`（约 `6,800万` tok）L2 DDR5 KV 缓存（支持 `KTV_L2_RAM_GB`）、锁页 DMA 暂存 |
+| **高速存储** | **PCIe 4.0 / 5.0 NVMe SSD** | 189 GiB L1/L14 Engram 磁盘表（`O_DIRECT`）、`KTVFB004` 秒启缓存（`23.0s`）、L3 64 GiB（约 `7,600万` tok）`KTVKV01` |
 | **软件栈** | **Ubuntu Linux · CUDA `13.5` · `g++-14` · Rust `2021`（`release`, `lto=thin`）** | 推理核心零 Python / 零 PyTorch，单一原生 `ktv-server` 可执行文件 |
 
 ---

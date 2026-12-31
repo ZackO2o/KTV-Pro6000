@@ -417,6 +417,8 @@ int ktv_rt_cow_clone_prefix(KtvRuntime* rt, int dst_slot_id, int pin_id);
 void ktv_rt_cow_unpin_prefix(KtvRuntime* rt, int pin_id);
 size_t ktv_rt_cow_pinned_pages(KtvRuntime* rt);
 size_t ktv_rt_kv_pool_total_pages(KtvRuntime* rt);
+void ktv_rt_trim_vram_pools(KtvRuntime* rt);
+void ktv_rt_get_vram_free_mib(KtvRuntime* rt, size_t* out_gpu0_mib, size_t* out_gpu1_mib);
 /* KTV v5.0 TierKV: Export an already-pinned COW prefix directly to host RAM/NVMe snapshot via batched GPU gather! */
 size_t ktv_rt_cow_pin_snapshot_bytes(KtvRuntime* rt, int pin_id);
 int ktv_rt_cow_pin_export_snapshot(KtvRuntime* rt, int pin_id, void* host_buf, size_t buf_bytes);
