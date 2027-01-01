@@ -46,6 +46,25 @@ if [[ -f "$OBJ_OR_BIN" ]]; then
   if [[ -z "$CUOBJDUMP" ]]; then
     echo "[KTV-Gate2] SKIP: cuobjdump binary not installed on host (Gate 1 PTXAS 0-spill still enforced)"
   else
+    echo "=== [Gate 1B] Hot-Kernel Zero-Stack/Local Resource Audit ($OBJ_OR_BIN) ==="
+    "$CUOBJDUMP" --dump-resource-usage "$OBJ_OR_BIN" | awk '
+    /^[[:space:]]*Function / { fn = $2 }
+    /STACK:/ {
+      stack = 0; localm = 0;
+      if (match($0, /STACK:[0-9]+/)) stack = substr($0, RSTART+6, RLENGTH-6) + 0;
+      if (match($0, /LOCAL:[0-9]+/)) localm = substr($0, RSTART+6, RLENGTH-6) + 0;
+      if (fn ~ /k_router_topk_batch|k_flashmla_decode_splitk_sm120|k_tree_sparse_latent_attn|k_fp8_gemm_small_m|k_fp8_wo_a_small_m|k_bf12_csr_mma_m16/) {
+        hot_checked++;
+        if (stack > 0 || localm > 0) {
+          hot_spilled++;
+          printf "  [HOT-SPILL] %s (STACK=%dB LOCAL=%dB)\n", fn, stack, localm;
+        }
+      }
+    }
+    END {
+      printf "[KTV-Gate1B] Hot kernels checked=%d | spilled=%d\n", hot_checked+0, hot_spilled+0;
+      if (hot_spilled > 0) exit 3;
+    }'
     "$CUOBJDUMP" --dump-sass "$OBJ_OR_BIN" | awk '
   /LDGSTS/ {
     ldgsts_tot++

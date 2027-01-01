@@ -27317,6 +27317,120 @@ static bool evacuate_elastic_tail_slots(KtvRuntime* rt, int need_slots, int& out
     return true;
 }
 
+/* KTV v9.20 Opt-In Calibration Tap (zero overhead when KTV_DUMP_HESSIAN unset):
+ * Accumulates 32x32 WHT_32-rotated input Hessians with 25x per-token Winsorize outlier clamping. */
+__global__ void k_calib_accum_h32_bf16(
+    const __nv_bfloat16* __restrict__ X_rot,
+    int S, int K,
+    float* __restrict__ H_out // [K/32, 32, 32]
+) {
+    int blk = blockIdx.x;
+    if (blk >= (K >> 5)) return;
+    __shared__ float s_H[1024];
+    __shared__ float s_x[32];
+    __shared__ float s_mean_e;
+    for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) s_H[idx] = 0.0f;
+    if (threadIdx.x == 0) s_mean_e = 0.0f;
+    __syncthreads();
+
+    float loc_e = 0.0f;
+    for (int t = threadIdx.x; t < S; t += blockDim.x) {
+        const __nv_bfloat16* row = X_rot + (size_t)t * K + (size_t)blk * 32;
+        float e = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) { float v = __bfloat162float(row[j]); e = fmaf(v, v, e); }
+        loc_e += e;
+    }
+    atomicAdd(&s_mean_e, loc_e);
+    __syncthreads();
+    float cap_e = fmaxf((s_mean_e / fmaxf((float)S, 1.0f)) * 25.0f, 1e-6f);
+
+    for (int t = 0; t < S; ++t) {
+        if (threadIdx.x < 32) {
+            s_x[threadIdx.x] = __bfloat162float(X_rot[(size_t)t * K + (size_t)blk * 32 + threadIdx.x]);
+        }
+        __syncthreads();
+        float e = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) e = fmaf(s_x[j], s_x[j], e);
+        float w = (e > cap_e) ? (cap_e / e) : 1.0f;
+        for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) {
+            int i = idx >> 5, j = idx & 31;
+            s_H[idx] = fmaf(w * s_x[i], s_x[j], s_H[idx]);
+        }
+        __syncthreads();
+    }
+    float* dst = H_out + (size_t)blk * 1024;
+    for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) {
+        dst[idx] += s_H[idx];
+    }
+}
+
+__global__ void k_calib_accum_h32_w2_from_gu(
+    const __nv_bfloat16* __restrict__ d_gu_bf, // [sub, 2 * DS_INTER] stacked [gate, up]
+    int sub,
+    float* __restrict__ H_out // [DS_INTER/32, 32, 32]
+) {
+    int blk = blockIdx.x;
+    if (blk >= (DS_INTER >> 5)) return;
+    __shared__ float s_H[1024];
+    __shared__ float s_x[32];
+    __shared__ float s_mean_e;
+    for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) s_H[idx] = 0.0f;
+    if (threadIdx.x == 0) s_mean_e = 0.0f;
+    __syncthreads();
+
+    float loc_e = 0.0f;
+    for (int t = 0; t < sub; ++t) {
+        if (threadIdx.x < 32) {
+            int col = blk * 32 + threadIdx.x;
+            float g = __bfloat162float(d_gu_bf[(size_t)t * (2 * DS_INTER) + col]);
+            float u = __bfloat162float(d_gu_bf[(size_t)t * (2 * DS_INTER) + DS_INTER + col]);
+            if (g > DS_SWIGLU_LIM) g = DS_SWIGLU_LIM;
+            if (u > DS_SWIGLU_LIM) u = DS_SWIGLU_LIM;
+            else if (u < -DS_SWIGLU_LIM) u = -DS_SWIGLU_LIM;
+            float h = (g / (1.0f + __expf(-g))) * u;
+            s_x[threadIdx.x] = ktv_vq4d::d_wht32_warp(h);
+        }
+        __syncthreads();
+        float e = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) e = fmaf(s_x[j], s_x[j], e);
+        if (threadIdx.x == 0) loc_e += e;
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) s_mean_e = loc_e;
+    __syncthreads();
+    float cap_e = fmaxf((s_mean_e / fmaxf((float)sub, 1.0f)) * 25.0f, 1e-6f);
+
+    for (int t = 0; t < sub; ++t) {
+        if (threadIdx.x < 32) {
+            int col = blk * 32 + threadIdx.x;
+            float g = __bfloat162float(d_gu_bf[(size_t)t * (2 * DS_INTER) + col]);
+            float u = __bfloat162float(d_gu_bf[(size_t)t * (2 * DS_INTER) + DS_INTER + col]);
+            if (g > DS_SWIGLU_LIM) g = DS_SWIGLU_LIM;
+            if (u > DS_SWIGLU_LIM) u = DS_SWIGLU_LIM;
+            else if (u < -DS_SWIGLU_LIM) u = -DS_SWIGLU_LIM;
+            float h = (g / (1.0f + __expf(-g))) * u;
+            s_x[threadIdx.x] = ktv_vq4d::d_wht32_warp(h);
+        }
+        __syncthreads();
+        float e = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 32; ++j) e = fmaf(s_x[j], s_x[j], e);
+        float w = (e > cap_e) ? (cap_e / e) : 1.0f;
+        for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) {
+            int i = idx >> 5, j = idx & 31;
+            s_H[idx] = fmaf(w * s_x[i], s_x[j], s_H[idx]);
+        }
+        __syncthreads();
+    }
+    float* dst = H_out + (size_t)blk * 1024;
+    for (int idx = threadIdx.x; idx < 1024; idx += blockDim.x) {
+        dst[idx] += s_H[idx];
+    }
+}
+
 static int slot_prefill_giant_vl_impl(
     KtvRuntime* rt,
     int slot_id,
@@ -27863,6 +27977,25 @@ static int slot_prefill_giant_vl_impl(
         }
     }
 
+    /* KTV v9.20 Opt-In Hessian Dump (inactive unless KTV_DUMP_HESSIAN env var is set, 0 overhead in prod!) */
+    const char* dump_h_path = getenv("KTV_DUMP_HESSIAN");
+    float* d_calib_H_w13 = nullptr;
+    float* d_calib_H_w2  = nullptr;
+    std::vector<uint64_t> calib_n_w13(rt->num_layers, 0);
+    std::vector<uint64_t> calib_n_w2(rt->num_layers, 0);
+    if (dump_h_path && dump_h_path[0] && S >= 1024 && !skip_late_layers && rt->vq4d_enabled) {
+        size_t b13 = (size_t)rt->num_layers * (DS_HIDDEN / 32) * 1024 * sizeof(float);
+        size_t b2  = (size_t)rt->num_layers * (DS_INTER  / 32) * 1024 * sizeof(float);
+        if (cudaMalloc(&d_calib_H_w13, b13) == cudaSuccess && cudaMalloc(&d_calib_H_w2, b2) == cudaSuccess) {
+            cudaMemset(d_calib_H_w13, 0, b13);
+            cudaMemset(d_calib_H_w2, 0, b2);
+        } else {
+            if (d_calib_H_w13) { cudaFree(d_calib_H_w13); d_calib_H_w13 = nullptr; }
+            if (d_calib_H_w2)  { cudaFree(d_calib_H_w2);  d_calib_H_w2  = nullptr; }
+            (void)cudaGetLastError();
+        }
+    }
+
     /* KTV v9.3a: Clean 1-Stream L2-HOT ALIAS 24MB MXFP8 + 8-Warp Unpack on GPU 0 (0 event tax, 0 L2 thrash!) */
     auto run_expert_gpu_async = [&](const uint8_t* eb, int off_e, int cnt, int layer_idx, bool is_cold = false) {
         float alpha = 1.0f, beta = 0.0f;
@@ -27914,6 +28047,10 @@ static int slot_prefill_giant_vl_impl(
                 }
                 k_gather_bf16_to_mxfp8_swz<<<dim3(((DS_HIDDEN >> 5) + 15) / 16, m_swz), 128>>>(d_xnorm_all, d_t, d_x_fp8, rt->d_x_sc_swz, sub, m_pad, DS_HIDDEN);
                 run_mxfp8_lt_gemm(rt, d_w13_fp8, d_w13_sc, d_x_fp8, rt->d_x_sc_swz, d_gu_bf, 2 * DS_INTER, m_pad, DS_HIDDEN, true);
+                if (d_calib_H_w2 != nullptr && sub > 0) {
+                    k_calib_accum_h32_w2_from_gu<<<DS_INTER / 32, 256>>>(d_gu_bf, sub, d_calib_H_w2 + (size_t)layer_idx * (DS_INTER / 32) * 1024);
+                    calib_n_w2[layer_idx] += (uint64_t)sub;
+                }
                 if (rt->vq4d_enabled) {
                     ktv_vq4d::k_swiglu_stacked_bf16_wht32_to_mxfp8_swz<<<dim3(((DS_INTER >> 5) + 3) / 4, m_swz), 128>>>(d_gu_bf, d_i_fp8, rt->d_x_sc_swz, sub, m_pad, DS_INTER);
                 } else {
@@ -29017,6 +29154,13 @@ static int slot_prefill_giant_vl_impl(
         cudaMemcpyAsync(h_csr_meta, d_csr_meta, (size_t)(2 * DS_EXPERTS + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, 0);
         cudaEventRecord(ev_csr_ready, 0);
         cudaEventSynchronize(ev_csr_ready);
+        if (d_calib_H_w13 != nullptr && act_S > 0) {
+            k_calib_accum_h32_bf16<<<DS_HIDDEN / 32, 256>>>(
+                d_xnorm_all + (size_t)act_start * DS_HIDDEN, act_S, DS_HIDDEN,
+                d_calib_H_w13 + (size_t)L * (DS_HIDDEN / 32) * 1024
+            );
+            calib_n_w13[L] += (uint64_t)act_S;
+        }
         double tp2 = now_ms();
         p1_ms += (tp2 - tp1);
 
@@ -29208,6 +29352,39 @@ static int slot_prefill_giant_vl_impl(
             if (prof_en) cudaEventRecord(ev_l[L][3], 0);
             p3_ms += (now_ms() - tp3);
         }
+    }
+
+    if (d_calib_H_w13 != nullptr && d_calib_H_w2 != nullptr && dump_h_path && dump_h_path[0]) {
+        cudaDeviceSynchronize();
+        const int32_t nl = rt->num_layers, b13 = DS_HIDDEN / 32, b2 = DS_INTER / 32, bs = 32;
+        const size_t n13 = (size_t)nl * b13 * 1024;
+        const size_t n2  = (size_t)nl * b2  * 1024;
+        std::vector<float> h13(n13), h2(n2);
+        cudaMemcpy(h13.data(), d_calib_H_w13, n13 * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h2.data(),  d_calib_H_w2,  n2  * sizeof(float), cudaMemcpyDeviceToHost);
+        for (int L = 0; L < nl; ++L) {
+            float inv13 = (calib_n_w13[L] > 0) ? (1.0f / (float)calib_n_w13[L]) : 1.0f;
+            float inv2  = (calib_n_w2[L]  > 0) ? (1.0f / (float)calib_n_w2[L])  : 1.0f;
+            for (size_t k = 0; k < (size_t)b13 * 1024; ++k) h13[(size_t)L * b13 * 1024 + k] *= inv13;
+            for (size_t k = 0; k < (size_t)b2  * 1024; ++k) h2[(size_t)L  * b2  * 1024 + k] *= inv2;
+        }
+        std::string tmp_p = std::string(dump_h_path) + ".tmp";
+        FILE* fp = fopen(tmp_p.c_str(), "wb");
+        if (fp) {
+            const char magic[8] = {'K','T','V','H','3','2','V','1'};
+            fwrite(magic, 1, 8, fp);
+            fwrite(&nl, 4, 1, fp); fwrite(&b13, 4, 1, fp); fwrite(&b2, 4, 1, fp); fwrite(&bs, 4, 1, fp);
+            fwrite(h13.data(), sizeof(float), n13, fp);
+            fwrite(h2.data(),  sizeof(float), n2,  fp);
+            fclose(fp);
+            rename(tmp_p.c_str(), dump_h_path);
+            fprintf(stderr, "[KTV-Hessian] Dumped 40L rotated Hessians (S=%d, W2_routed_L0=%llu) -> %s\n",
+                    S, (unsigned long long)calib_n_w2[0], dump_h_path);
+        }
+        cudaFree(d_calib_H_w13);
+        cudaFree(d_calib_H_w2);
+        d_calib_H_w13 = nullptr;
+        d_calib_H_w2  = nullptr;
     }
 
     if (out_last_token) {
