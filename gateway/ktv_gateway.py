@@ -17,6 +17,7 @@ Zero external dependencies (Python 3 stdlib only, TCP_NODELAY, <0.3 ms proxy ove
 
 import argparse
 import collections
+import difflib
 import hashlib
 import http.client
 import json
@@ -444,7 +445,7 @@ def validate_tool_choice_openai(payload: dict) -> str | None:
     return None
 
 
-COUNTER_TOKEN_RE = re.compile(r"(?i)\b([a-z][a-z0-9_-]{1,28}?)(\d{1,5})(?=[-_.'\"/\s]|$)")
+COUNTER_TOKEN_RE = re.compile(r"(?i)\b([a-z][a-z0-9_-]{1,28}?)(\d{1,6}[a-z]{0,3})(?=[-_.'\"/\s\\)}\];,:]|$)")
 
 
 def _fold_loop_arg(val, fold_counters: bool = False) -> str:
@@ -471,6 +472,60 @@ def _fold_loop_arg(val, fold_counters: bool = False) -> str:
     return s
 
 
+def _extract_paging_sig(val, out: list[str]) -> None:
+    if isinstance(val, dict):
+        for k in sorted(val.keys()):
+            kl = str(k).lower()
+            v = val[k]
+            if kl in PAGING_KEYS:
+                out.append(f"{kl}={json.dumps(v, sort_keys=True, ensure_ascii=False)}")
+            else:
+                _extract_paging_sig(v, out)
+    elif isinstance(val, list):
+        for x in val:
+            _extract_paging_sig(x, out)
+
+
+def _tool_turn_meta(msg: dict) -> tuple[tuple[str, ...], str, str]:
+    """Return (tool_names, paging_sig, normalized_prose_sig) for near-duplicate loop checks."""
+    tcs = msg.get("tool_calls") or []
+    names: list[str] = []
+    paging: list[str] = []
+    for tc in tcs:
+        fn = tc.get("function") or {}
+        names.append(str(fn.get("name", "")))
+        raw_args = fn.get("arguments", "")
+        try:
+            parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            _extract_paging_sig(parsed, paging)
+        except Exception:
+            pass
+    c = msg.get("content")
+    prose = _extract_user_text(c) if isinstance(c, (str, list)) else ""
+    prose_norm = " ".join(prose.split())[:256]
+    if len(prose_norm) < 20:
+        prose_norm = ""
+    return tuple(names), "|".join(paging), prose_norm
+
+
+def _common_affix_similarity(a: str, b: str) -> float:
+    """O(L) prefix+suffix overlap similarity (catches single-site alphabetic/hex temp-name mutations instantly)."""
+    if a == b:
+        return 1.0
+    la, lb = len(a), len(b)
+    if la == 0 or lb == 0:
+        return 0.0
+    lim = min(la, lb)
+    pref = 0
+    while pref < lim and a[pref] == b[pref]:
+        pref += 1
+    suf = 0
+    rem = lim - pref
+    while suf < rem and a[la - 1 - suf] == b[lb - 1 - suf]:
+        suf += 1
+    return (pref + suf) / max(la, lb)
+
+
 def _tool_turn_skeleton(msg: dict, fold_counters: bool = False) -> str | None:
     tcs = msg.get("tool_calls")
     if not isinstance(tcs, list) or not tcs:
@@ -490,13 +545,14 @@ def _tool_turn_skeleton(msg: dict, fold_counters: bool = False) -> str | None:
 
 
 def _fold_tool_output(text: str) -> str:
-    """Normalize volatile timestamps/UUIDs in tool output while preserving real numeric progress."""
+    """Normalize volatile timestamps/UUIDs/temp-script counters in tool output while preserving numeric progress."""
     s = text.strip()[:2048]
     s = UUID_RE.sub("<UUID>", s)
     s = ISO_TS_RE.sub("<TS>", s)
     s = DATE_SLASH_RE.sub("<DATE>", s)
     s = CLOCK_TS_RE.sub("<CLK>", s)
     s = LONG_NUM_RE.sub("<NUM>", s)
+    s = COUNTER_TOKEN_RE.sub(r"\1<N>", s)
     return s
 
 
@@ -512,19 +568,19 @@ def _extract_user_text(content) -> str:
 
 def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> str:
     """
-    KTV CrossTurnLoopGuard v2 (2-Stage Escalation):
-    - Walks trailing tool-call turns transparently across automated client reminders
-      (<system-reminder>, <environment_details>, <time-context>, list blocks, empty user msgs).
-    - Stage 1 (p=1 >=4 stagnant or >=5 identical; p=2..4 >=3*p stagnant):
-      Appends Pivot Notice to last message + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
-    - Stage 2 Hard Circuit-Breaker (p=1 >=6 stagnant or >=7 identical; p=2..4 >=4*p stagnant):
-      Forces `tool_choice="none"` for this turn so a stuck agent is 100% guaranteed to stop looping
-      and summarize blockers to the user!
-    - Changing tool outputs (<5 identical calls) or distinct arguments NEVER false-trigger!
+    KTV CrossTurnLoopGuard v3 (2-Stage Escalation + General Near-Duplicate & Verbatim-Prose Loop Catcher):
+    - Walks trailing tool-call turns transparently across automated client reminders.
+    - Catches exact loops, numeric & alphanumeric/alphabetic suffix counters (`recheck49->50`, `probe62222ai->aj`),
+      random temp-file mutations (>=92% O(L) similarity on >=120-char commands with identical paging & stagnant output),
+      and verbatim repeated assistant prose + identical tool + identical output.
+    - Stage 1 (p=1 >=4 stagnant or >=5 repeated; p=2..4 >=3*p stagnant):
+      Appends Pivot Notice + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
+    - Stage 2 Hard Circuit-Breaker (p=1 >=6 stagnant or >=7 repeated; p=2..4 >=4*p stagnant):
+      Forces `tool_choice="none"` (KV-cache-preserving via v9.15!) to guarantee clean loop termination.
+    - Changing paging keys, short distinct target sweeps, or progressing tool outputs NEVER false-trigger!
     """
-    turns: list[tuple[str, str, str]] = []
+    turns: list[tuple[str, str, str, tuple[str, ...], str, str]] = []
     pending_tool_outs: list[str] = []
-    break_reason = ""
     for m in reversed(messages):
         role = m.get("role")
         if role == "tool":
@@ -533,11 +589,11 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         elif role == "assistant":
             sk = _tool_turn_skeleton(m, fold_counters=False)
             if sk is None:
-                break_reason = "asst_no_tc"
                 break
             sk_cnt = _tool_turn_skeleton(m, fold_counters=True) or sk
             out_sig = hashlib.sha256("\n".join(reversed(pending_tool_outs)).encode("utf-8", errors="replace")).hexdigest()[:16]
-            turns.append((sk, sk_cnt, out_sig))
+            names, paging, prose = _tool_turn_meta(m)
+            turns.append((sk, sk_cnt, out_sig, names, paging, prose))
             pending_tool_outs = []
             if len(turns) >= 20:
                 break
@@ -562,7 +618,6 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
             )
             if is_empty or is_auto_wrapper or is_auto_time or is_loop_warn:
                 continue
-            break_reason = f"user_len={len(tr)}"
             break
 
     if len(turns) < 4:
@@ -571,6 +626,9 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
     skels = [t[0] for t in turns]
     skels_cnt = [t[1] for t in turns]
     outs = [t[2] for t in turns]
+    names_l = [t[3] for t in turns]
+    paging_l = [t[4] for t in turns]
+    prose_l = [t[5] for t in turns]
 
     detected_p = 0
     hard_break = False
@@ -586,20 +644,49 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
             same_cnt_n += 1
         else:
             break
-    # Catch counter-incrementing loops (e.g. `hyatt-recheck45` -> `hyatt-recheck46`) while keeping
-    # short distinct target sweeps (<120 chars with changing outputs) untouched!
-    eff_same_n = same_tail_n
-    if same_cnt_n > eff_same_n and (len(skels[-1]) >= 120 or sum(1 for o in outs[-same_cnt_n:] if o == outs[-1]) >= 4):
-        eff_same_n = same_cnt_n
 
+    # Near-duplicate & verbatim-prose streak (beats alphabetic/random-hex temp-file counters cleanly)
+    same_near_n = 1
+    last_sc = skels_cnt[-1]
+    last_out = outs[-1]
+    last_names = names_l[-1]
+    last_paging = paging_l[-1]
+    last_prose = prose_l[-1]
+    for i in range(len(turns) - 2, -1, -1):
+        if names_l[i] != last_names or paging_l[i] != last_paging:
+            break
+        cur_sc = skels_cnt[i]
+        matched = cur_sc == last_sc
+        if not matched and len(last_sc) >= 120 and len(cur_sc) >= 120:
+            la, lb = len(cur_sc), len(last_sc)
+            if min(la, lb) / max(la, lb) >= 0.90:
+                sim = _common_affix_similarity(cur_sc, last_sc)
+                if sim >= 0.92:
+                    matched = True
+                elif outs[i] == last_out and difflib.SequenceMatcher(None, cur_sc[:4096], last_sc[:4096]).quick_ratio() >= 0.92:
+                    matched = True
+        if not matched and last_prose and prose_l[i] == last_prose and outs[i] == last_out:
+            matched = True
+        if matched:
+            same_near_n += 1
+        else:
+            break
+
+    eff_same_n = same_tail_n
+    if same_cnt_n > eff_same_n and (len(skels[-1]) >= 120 or sum(1 for o in outs[-same_cnt_n:] if o == last_out) >= 4):
+        eff_same_n = same_cnt_n
+    if same_near_n > eff_same_n:
+        near_stag = sum(1 for o in outs[-same_near_n:] if o == last_out)
+        if near_stag >= 4 or (len(skels[-1]) >= 200 and same_near_n >= 5):
+            eff_same_n = same_near_n
+
+    stag_n = sum(1 for o in outs[-eff_same_n:] if o == last_out) if eff_same_n >= 1 else 0
     if eff_same_n >= 7:
         detected_p = 1
         hard_break = True
-    elif eff_same_n >= 5:
-        stag_n = sum(1 for o in outs[-eff_same_n:] if o == outs[-1])
-        if stag_n >= 4 or eff_same_n >= 6:
-            detected_p = 1
-            hard_break = stag_n >= 6 or eff_same_n >= 7
+    elif eff_same_n >= 4 and (stag_n >= 4 or eff_same_n >= 6):
+        detected_p = 1
+        hard_break = stag_n >= 6 or eff_same_n >= 7
     if not detected_p:
         for seq in (skels, skels_cnt):
             for p in (1, 2, 3, 4):
