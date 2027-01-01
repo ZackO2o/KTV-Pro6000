@@ -14896,9 +14896,10 @@ static inline void run_fp8_linear_g1(
         int m_swz = (m_pad + 127) & ~127;
         int K_sc = in_dim >> 5;
         k_quant_f32_to_mxfp8_swz<<<dim3((K_sc + 3) / 4, m_swz), 128, 0, st>>>(d1_x, rt->d1_x_mxfp8, rt->d1_x_mxfp8_sc, M, m_pad, in_dim);
-        float* d_dst = (m_pad == M) ? d1_y : (float*)rt->d_gpu1_w_fp8;
+        const bool dst_has_pad = (m_pad == M) || (d1_y == rt->d1_q) || (d1_y == rt->d1_attn_out);
+        float* d_dst = dst_has_pad ? d1_y : (float*)rt->d_gpu1_w_fp8;
         if (run_mxfp8_lt_gemm_gpu1(rt, mat.w, mat.s_swz, rt->d1_x_mxfp8, rt->d1_x_mxfp8_sc, d_dst, out_dim, m_pad, in_dim, false)) {
-            if (m_pad != M) cudaMemcpyAsync(d1_y, d_dst, (size_t)M * out_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            if (!dst_has_pad) cudaMemcpyAsync(d1_y, d_dst, (size_t)M * out_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
             return;
         }
     }
@@ -14941,15 +14942,17 @@ static inline void run_wo_ab_half_f32(
         if (is_g1) {
             run_mxfp8_lt_gemm_batched_gpu1(rt, wo_a.w, wo_a.s_swz, x8, xs, d_omid, DS_O_LORA, m_pad, 4096, 4096, false, 4);
             k_quant_f32_to_mxfp8_swz<<<dim3((4096 >> 5) / 4, m_swz), 128, 0, st>>>(d_omid, x8, xs, M, m_pad, 4096);
-            float* d_dst = (m_pad == M) ? d_attn_out : (float*)rt->d_gpu1_w_fp8;
+            const bool dst_has_pad = (m_pad == M) || (d_attn_out == rt->d1_attn_out);
+            float* d_dst = dst_has_pad ? d_attn_out : (float*)rt->d_gpu1_w_fp8;
             run_mxfp8_lt_gemm_gpu1(rt, wo_b.w, wo_b.s_swz, x8, xs, d_dst, DS_HIDDEN, m_pad, 4096, false);
-            if (m_pad != M) cudaMemcpyAsync(d_attn_out, d_dst, (size_t)M * DS_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            if (!dst_has_pad) cudaMemcpyAsync(d_attn_out, d_dst, (size_t)M * DS_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, st);
         } else {
             run_mxfp8_lt_gemm_batched8(rt, wo_a.w, wo_a.s_swz, x8, xs, d_omid, DS_O_LORA, m_pad, 4096, 4096, false, 4);
             k_quant_f32_to_mxfp8_swz<<<dim3((4096 >> 5) / 4, m_swz), 128, 0, st>>>(d_omid, x8, xs, M, m_pad, 4096);
-            float* d_dst = (m_pad == M) ? d_attn_out : (float*)rt->d_w_bf16;
+            const bool dst_has_pad = (m_pad == M) || (d_attn_out == rt->d_attn_out);
+            float* d_dst = dst_has_pad ? d_attn_out : (float*)rt->d_w_bf16;
             run_mxfp8_lt_gemm(rt, wo_b.w, wo_b.s_swz, x8, xs, d_dst, DS_HIDDEN, m_pad, 4096, false);
-            if (m_pad != M) cudaMemcpyAsync(d_attn_out, d_dst, (size_t)M * DS_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, st);
+            if (!dst_has_pad) cudaMemcpyAsync(d_attn_out, d_dst, (size_t)M * DS_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, st);
         }
         return;
     }
@@ -17366,9 +17369,12 @@ static inline void run_fp8_linear(
         int m_swz = (m_pad + 127) & ~127;
         const uint8_t* s_swz = get_fp8_swz_scales(rt, mat, out_dim, in_dim);
         k_quant_f32_to_mxfp8_swz<<<dim3((K_sc + 3) / 4, m_swz), 128>>>(d_x, (uint8_t*)rt->d_x_bf16, rt->d_x_sc_swz, M, m_pad, in_dim);
-        float* d_dst = (m_pad == M) ? d_y : (float*)rt->d_w_bf16;
+        const bool dst_has_pad = (m_pad == M)
+            || (d_y == rt->d_q) || (d_y == rt->d_qr) || (d_y == rt->d_kv)
+            || (d_y == rt->d_attn_out) || (d_y == rt->d_idx_q);
+        float* d_dst = dst_has_pad ? d_y : (float*)rt->d_w_bf16;
         if (run_mxfp8_lt_gemm(rt, mat.w, s_swz, (const uint8_t*)rt->d_x_bf16, rt->d_x_sc_swz, d_dst, out_dim, m_pad, in_dim, false)) {
-            if (m_pad != M) {
+            if (!dst_has_pad) {
                 cudaMemcpyAsync(d_y, d_dst, (size_t)M * out_dim * 4, cudaMemcpyDeviceToDevice, 0);
             }
             return;
@@ -17442,9 +17448,12 @@ static inline void run_fp8_linear(
         int m_swz = (m_pad + 127) & ~127;
         const uint8_t* s_swz = get_fp8_swz_scales(rt, mat, out_dim, in_dim);
         k_quant_f32_to_mxfp8_swz<<<dim3((K_sc + 3) / 4, m_swz), 128>>>(d_x, (uint8_t*)rt->d_x_bf16, rt->d_x_sc_swz, M, m_pad, in_dim);
-        float* d_dst = (m_pad == M) ? d_y : (float*)rt->d_w_bf16;
+        const bool dst_has_pad = (m_pad == M)
+            || (d_y == rt->d_q) || (d_y == rt->d_qr) || (d_y == rt->d_kv)
+            || (d_y == rt->d_attn_out) || (d_y == rt->d_idx_q);
+        float* d_dst = dst_has_pad ? d_y : (float*)rt->d_w_bf16;
         if (run_mxfp8_lt_gemm(rt, mat.w, s_swz, (const uint8_t*)rt->d_x_bf16, rt->d_x_sc_swz, d_dst, out_dim, m_pad, in_dim, false)) {
-            if (m_pad != M) {
+            if (!dst_has_pad) {
                 cudaMemcpyAsync(d_y, d_dst, (size_t)M * out_dim * 4, cudaMemcpyDeviceToDevice, 0);
             }
             return;
@@ -17704,8 +17713,8 @@ static inline void run_nvfp4_draft_head_logits(
     int K_sc = DS_HIDDEN >> 4; /* 320 */
     uint8_t* d_x_nv4 = (uint8_t*)rt->d_x_bf16;
     uint8_t* d_x_swz = rt->d_x_sc_swz;
-    for (int off = 0; off < M; off += 64) {
-        int c = std::min(64, M - off);
+    for (int off = 0; off < M; off += 128) {
+        int c = std::min(128, M - off);
         int m_pad = (c + 15) & ~15;
         int m_swz = (m_pad + 127) & ~127;
         k_quant_f32_to_nvfp4_swz<<<dim3((K_sc + 7) / 8, m_swz), 128, 0, st>>>(
@@ -26968,7 +26977,8 @@ int ktv_rt_dspark_draft_multi_slot(
         cudaMemcpyAsync(rt->d_gumbel_seeds, h_seeds, (size_t)act_n * sizeof(uint64_t), cudaMemcpyHostToDevice, 0);
 
         float* d_me_batch = rt->d_lora_mid;
-        float* d_mbias_batch = (float*)((uint8_t*)rt->d_w_bf16 + 64ULL * 1024 * 1024);
+        /* KTV v9.22: d_all_logits reaches 78.9 MiB at C=32 (160x129280x4); place d_mbias_batch at +96 MiB inside 144 MiB d_w_bf16! */
+        float* d_mbias_batch = (float*)((uint8_t*)rt->d_w_bf16 + 96ULL * 1024 * 1024);
 
         /* Wave 14B: Zero-Sync Full-GPU Multi-Slot D-Spark 5-Step Markov + Confidence Loop!
          * Eliminates 400KB sync D2H, CPU 5120-dim dot loop, and 10 mid-loop CPU-GPU stalls (-2.2ms/step on C=4)! */
@@ -31545,7 +31555,7 @@ int ktv_rt_decode_multi_slot_spec(
     while (s_cur < num_slots) {
         int s_end = s_cur;
         int chunk_m = 0;
-        while (s_end < num_slots && chunk_m + slot_widths[s_end] <= 64) {
+        while (s_end < num_slots && chunk_m + slot_widths[s_end] <= 128) {
             chunk_m += slot_widths[s_end];
             s_end++;
         }
@@ -33233,6 +33243,7 @@ int ktv_rt_prefill_packed_multi_slot(
         for (int t = 0; t < total_M; ++t) {
             for (int k = 0; k < DS_TOP_K; ++k) {
                 uint16_t eid = rt->h_route_ids[(size_t)t * DS_TOP_K + k];
+                if (eid >= DS_EXPERTS) continue;
                 lg.expert_freq[eid]++;
                 rt->exp_count[eid]++;
                 if (rt->h_route_cpu[(size_t)t * DS_TOP_K + k] == 1) cpu_misses++; else gpu_hits++;
@@ -33243,6 +33254,7 @@ int ktv_rt_prefill_packed_multi_slot(
         for (int t = 0; t < total_M; ++t) {
             for (int k = 0; k < DS_TOP_K; ++k) {
                 uint16_t eid = rt->h_route_ids[(size_t)t * DS_TOP_K + k];
+                if (eid >= DS_EXPERTS) continue;
                 int idx = rt->exp_cur[eid]++;
                 rt->exp_toks_flat[idx] = t;
                 rt->exp_wts_flat[idx] = rt->h_route_w[(size_t)t * DS_TOP_K + k];

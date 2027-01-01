@@ -723,6 +723,15 @@ impl ActiveSlot {
                     return max_g.min(5);
                 }
             }
+            if concurrency >= 12 && self.job.params.temperature > 1e-5 {
+                /* KTV v9.22: High-concurrency (C>=12) stochastic 1-round D-Spark cap (eliminates wasted 2nd/3rd draft rounds & cuts ITL!) */
+                let stoch_cap = max_g.min(4);
+                if self.verify_steps >= 2 {
+                    if p < 0.35 { return stoch_cap.min(2); }
+                    if p < 0.52 { return stoch_cap.min(3); }
+                }
+                return stoch_cap;
+            }
             let brief_g = max_g.min(5);
             if self.spec_short_mode { brief_g } else { max_g }
         }
@@ -745,7 +754,8 @@ impl ActiveSlot {
             (5usize, 15usize, 0.065f64)
         } else {
             let max_g = (256 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
-            (max_g.min(5), max_g, 0.045f64)
+            let c = if concurrency >= 8 { 0.085f64 } else { 0.045f64 };
+            (max_g.min(5), max_g, c)
         };
         let want_short = Self::expected_spec_rate(p, short_w, cost) > 1.10 * Self::expected_spec_rate(p, long_w, cost);
         if want_short != self.spec_short_mode {
@@ -1697,7 +1707,7 @@ fn spawn_continuous_batch_engine(
                             }
                         }
                         if first_uncached_lcp < 64 {
-                            let max_pack_budget = if active.is_empty() { 65536usize } else { 16384usize };
+                            let max_pack_budget = if active.is_empty() { 24576usize } else { 16384usize };
                             for j in waiting.iter().take(avail_slots) {
                                 if !j.raw_images.is_empty()
                                     || j.response_format.is_some()
@@ -1775,9 +1785,34 @@ fn spawn_continuous_batch_engine(
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                for (idx, job) in jobs.into_iter().enumerate() {
-                                    rt.slot_free(sids[idx]);
-                                    let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                                if msg.contains("rc=-5") || msg.contains("OOM") {
+                                    // KTV v9.22 Graceful OOM Fallback: fall back to VRAM-aware single-slot prefill instead of dropping streams!
+                                    for (idx, job) in jobs.into_iter().enumerate() {
+                                        let sid = sids[idx];
+                                        match rt.prefill_slot_vl_ex(sid, &job.prompt_ids, &[], None, job.lora_scale, &job.params, job.seed) {
+                                            Ok((mut ft, cached_len, p_ms, _)) => {
+                                                let mut slot = ActiveSlot::from_prefilled(sid, job, cached_len, p_ms, Arc::clone(&struct_vocab));
+                                                let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
+                                                    || (slot.history.len() + 1 >= rt.max_seq_len);
+                                                if done {
+                                                    rt.slot_free(sid);
+                                                    slot.finish_and_send();
+                                                } else {
+                                                    slot.next_tok = ft;
+                                                    active.push(slot);
+                                                }
+                                            }
+                                            Err(se) => {
+                                                rt.slot_free(sid);
+                                                let _ = job.tx.send(StreamEvent::Error(se.to_string()));
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    for (idx, job) in jobs.into_iter().enumerate() {
+                                        rt.slot_free(sids[idx]);
+                                        let _ = job.tx.send(StreamEvent::Error(msg.clone()));
+                                    }
                                 }
                             }
                         }
@@ -2295,8 +2330,14 @@ fn spawn_continuous_batch_engine(
                         let allow_spec = s.forced_close_cooldown == 0 && think_draft_cap > 0;
                         if s.forced_close_cooldown > 0 { s.forced_close_cooldown -= 1; }
                         let gov_g = s.select_spec_gamma(b, global_hit_ema);
-                        let suffix_cap = if grammar_active || !allow_spec { 0 } else { s.job.dspark_gamma.map(|g| g.min(15)).unwrap_or(15).min(remain).min(room).min(think_draft_cap).min(total_m_budget) };
-                        let max_draft = if grammar_active || !allow_spec { 0 } else { gov_g.min(15).min(remain).min(room).min(think_draft_cap).min(total_m_budget) };
+                        /* KTV v9.22 Fair-Share Verification Budget: guarantees EVERY active slot [0..b) gets its fair
+                         * share of the global B=256 token budget (eliminates C=16/32 tail-slot starvation where early
+                         * SpecMem/SAM hits consumed all 224 draft tokens and starved slots 15..31 to w=1!). */
+                        let rem_slots = b.saturating_sub(i).max(1);
+                        let fair_cap = (total_m_budget / rem_slots).min(15);
+                        let stoch_suffix_cap = if b >= 12 && s.job.params.temperature > 1e-5 { fair_cap.min(6) } else { fair_cap };
+                        let suffix_cap = if grammar_active || !allow_spec { 0 } else { s.job.dspark_gamma.map(|g| g.min(15)).unwrap_or(stoch_suffix_cap).min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget) };
+                        let max_draft = if grammar_active || !allow_spec { 0 } else { gov_g.min(15).min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget) };
 
                         let mut sam_q = Vec::with_capacity(17);
                         let qstart = cur_pos.saturating_sub(15);
@@ -6407,7 +6448,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.21","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.22","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
