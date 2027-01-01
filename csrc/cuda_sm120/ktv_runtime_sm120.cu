@@ -32163,6 +32163,7 @@ static inline bool ensure_kv_pack_stage(KtvRuntime* rt) {
 
 static inline int kv_export_pages_batched(KtvRuntime* rt, const int32_t* page_ids, size_t n_pages, uint8_t* host_dst) {
     if (n_pages == 0) return 0;
+    /* KTV v9.18: Use synchronous cudaMemcpy D2H for pageable Rust Vec<u8> buffers to avoid CUDA 13.5 cuMemcpyDtoHAsync_v2 stalls. */
     if (ensure_kv_pack_stage(rt)) {
         for (size_t off = 0; off < n_pages; off += KtvRuntime::KV_PACK_CHUNK_PAGES) {
             size_t cnt = std::min(KtvRuntime::KV_PACK_CHUNK_PAGES, n_pages - off);
@@ -32172,7 +32173,7 @@ static inline int kv_export_pages_batched(KtvRuntime* rt, const int32_t* page_id
                 rt->d_kv_pack_pids, (int)cnt, rt->d_kv_pack_stage
             );
             size_t bytes = cnt * KtvRuntime::KV_PAGE_PACKED_BYTES;
-            if (cudaMemcpyAsync(host_dst + off * KtvRuntime::KV_PAGE_PACKED_BYTES, rt->d_kv_pack_stage, bytes, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+            if (cudaMemcpy(host_dst + off * KtvRuntime::KV_PAGE_PACKED_BYTES, rt->d_kv_pack_stage, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
         }
         return 0;
     }
@@ -32184,13 +32185,13 @@ static inline int kv_export_pages_batched(KtvRuntime* rt, const int32_t* page_id
     uint8_t* p = host_dst;
     for (size_t i = 0; i < n_pages; ++i) {
         size_t pp = (size_t)page_ids[i];
-        if (cudaMemcpyAsync(p, rt->d_kv_pool_comp_w + pp * cw_pg, cw_pg, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, rt->d_kv_pool_comp_w + pp * cw_pg, cw_pg, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
         p += cw_pg;
-        if (cudaMemcpyAsync(p, rt->d_kv_pool_comp_s + pp * cs_pg, cs_pg, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, rt->d_kv_pool_comp_s + pp * cs_pg, cs_pg, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
         p += cs_pg;
-        if (cudaMemcpyAsync(p, rt->d_kv_pool_idx_w  + pp * iw_pg, iw_pg, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, rt->d_kv_pool_idx_w  + pp * iw_pg, iw_pg, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
         p += iw_pg;
-        if (cudaMemcpyAsync(p, rt->d_kv_pool_idx_s  + pp * is_pg, is_pg, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, rt->d_kv_pool_idx_s  + pp * is_pg, is_pg, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
         p += is_pg;
     }
     return 0;
@@ -32303,7 +32304,7 @@ int ktv_rt_slot_kv_snapshot_save(KtvRuntime* rt, int slot_id, int prefix_len, vo
 
     uint8_t* p = (uint8_t*)host_buf;
     size_t n_win = (size_t)rt->num_layers * DS_WIN_SIZE * DS_HEAD_DIM * 2;
-    if (cudaMemcpyAsync(p, slot_win_kv_ptr(rt, slot_id, 0), n_win, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, slot_win_kv_ptr(rt, slot_id, 0), n_win, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += n_win;
 
     int rc = kv_export_pages_batched(rt, rt->slot_pages[slot_id].data(), n_pages, p);
@@ -32311,13 +32312,13 @@ int ktv_rt_slot_kv_snapshot_save(KtvRuntime* rt, int slot_id, int prefix_len, vo
     p += n_pages * KtvRuntime::KV_PAGE_PACKED_BYTES;
 
     size_t ns = (size_t)3 * 2 * DS_HEAD_DIM * 4;
-    if (cudaMemcpyAsync(p, slot_comp_kv_state_ptr(rt, slot_id, 0), ns, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, slot_comp_kv_state_ptr(rt, slot_id, 0), ns, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += ns;
-    if (cudaMemcpyAsync(p, slot_comp_sc_state_ptr(rt, slot_id, 0), ns, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, slot_comp_sc_state_ptr(rt, slot_id, 0), ns, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += ns;
     if (rt->d_mtp_win_kv_bf16) {
         size_t nm = (size_t)DS_MTP_LAYERS * DS_WIN_SIZE * DS_HEAD_DIM * 2;
-        if (cudaMemcpyAsync(p, slot_mtp_win_kv_ptr(rt, slot_id, 0), nm, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, slot_mtp_win_kv_ptr(rt, slot_id, 0), nm, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return -4;
     return 0;
@@ -32384,7 +32385,7 @@ int ktv_rt_cow_pin_export_snapshot(KtvRuntime* rt, int pin_id, void* host_buf, s
 
     uint8_t* p = (uint8_t*)host_buf;
     size_t n_win = (size_t)rt->num_layers * DS_WIN_SIZE * DS_HEAD_DIM * 2;
-    if (cudaMemcpyAsync(p, pin.d_win_kv, n_win, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, pin.d_win_kv, n_win, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += n_win;
 
     int rc = kv_export_pages_batched(rt, pin.pages.data(), n_pages, p);
@@ -32392,13 +32393,13 @@ int ktv_rt_cow_pin_export_snapshot(KtvRuntime* rt, int pin_id, void* host_buf, s
     p += n_pages * KtvRuntime::KV_PAGE_PACKED_BYTES;
 
     size_t ns = (size_t)3 * 2 * DS_HEAD_DIM * 4;
-    if (cudaMemcpyAsync(p, pin.d_comp_kv_st, ns, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, pin.d_comp_kv_st, ns, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += ns;
-    if (cudaMemcpyAsync(p, pin.d_comp_sc_st, ns, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+    if (cudaMemcpy(p, pin.d_comp_sc_st, ns, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     p += ns;
     if (rt->d_mtp_win_kv_bf16 && pin.d_mtp_win) {
         size_t nm = (size_t)DS_MTP_LAYERS * DS_WIN_SIZE * DS_HEAD_DIM * 2;
-        if (cudaMemcpyAsync(p, pin.d_mtp_win, nm, cudaMemcpyDeviceToHost, 0) != cudaSuccess) return -3;
+        if (cudaMemcpy(p, pin.d_mtp_win, nm, cudaMemcpyDeviceToHost) != cudaSuccess) return -3;
     }
     if (cudaDeviceSynchronize() != cudaSuccess) return -4;
     return 0;

@@ -1816,9 +1816,9 @@ fn spawn_continuous_batch_engine(
 
                     if job.prompt_ids.len() >= rt.max_seq_len {
                         rt.slot_free(slot_id);
-                        let _ = job.tx.send(StreamEvent::Error(format!(
-                            "context_length_exceeded: prompt {} >= max_seq {}",
-                            job.prompt_ids.len(), rt.max_seq_len
+                        let _ = job.tx.send(StreamEvent::Error(format_context_length_error(
+                            job.prompt_ids.len(),
+                            rt.max_seq_len,
                         )));
                         continue;
                     }
@@ -2764,7 +2764,7 @@ fn prepare_and_submit_chat(
         let msg_refs: Vec<(&str, &str)> = req.messages.iter().map(|(r, c)| (r.as_str(), c.as_str())).collect();
         let pids = tok.encode_chat_messages_v41_with_effort(&msg_refs, true, req.thinking, req.reasoning_budget);
         if pids.len() >= state.max_seq_len {
-            let msg = format!("context_length_exceeded: prompt {} tokens >= max_seq {}", pids.len(), state.max_seq_len);
+            let msg = format_context_length_error(pids.len(), state.max_seq_len);
             write_api_error(stream, "400 Bad Request", "invalid_request_error", Some("context_length_exceeded"), &msg, anthropic_fmt);
             return None;
         }
@@ -3107,9 +3107,81 @@ fn parse_optional_positive_limit(body: &str, keys: &[&str]) -> Result<Option<usi
 
 /// KTV v5.2 + v9.15 Zero-Dependency DeepSeek DSML Tool-Call Schema Injector (supports OpenAI, Responses & Anthropic `"tools"` + `"tool_choice"`):
 /// Returns `(system_tools_block, tail_choice_note, offered_tool_names, tools_disabled_by_choice)`.
-/// KTV v9.15 Cache-Preserving `tool_choice`: keeps token-0 `system_tools_block` 100% BIT-IDENTICAL across
-/// `auto` / `none` / `required` / named `tool_choice` and places `tail_choice_note` at the end of `messages`
-/// so switching `tool_choice` (e.g. LoopGuard Stage-2 `none`) preserves 99.9% of 288K-780K KV prefix cache!
+/// KTV v9.18: Unified context-length error wording compatible with both OpenAI (`code: context_length_exceeded`)
+/// and Claude Code auto-compaction (`prompt is too long: N tokens > M maximum`).
+#[inline]
+fn format_context_length_error(prompt_tokens: usize, max_seq_len: usize) -> String {
+    format!("prompt is too long: {prompt_tokens} tokens > {max_seq_len} maximum")
+}
+
+#[inline]
+fn is_context_length_error(msg: &str) -> bool {
+    msg.starts_with("context_length_exceeded") || msg.starts_with("prompt is too long:")
+}
+
+fn push_dsml_tool_obj(
+    obj: &str,
+    ns_prefix: Option<(&str, &str)>,
+    offered: &mut Vec<String>,
+    defs: &mut Vec<String>,
+) {
+    // OpenAI style: {"type":"function","function":{"name":...,"description":...,"parameters":...}}
+    // Anthropic / Responses style: {"name":...,"description":...,"input_schema":...} or built-in computer_*/bash_*/text_editor_*
+    let target = find_top_level_value(obj, "function").filter(|v| v.starts_with('{')).unwrap_or(obj);
+    let Some(raw_name) = parse_top_str(target, "name") else { return };
+    if raw_name.is_empty() {
+        return;
+    }
+    let name = match ns_prefix {
+        Some((ns, _)) if !ns.is_empty() && !raw_name.contains("::") => format!("{ns}::{raw_name}"),
+        _ => raw_name,
+    };
+    let mut desc = parse_top_str(target, "description").unwrap_or_default();
+    if let Some((_, ns_desc)) = ns_prefix {
+        if !ns_desc.is_empty() {
+            if desc.is_empty() {
+                desc = ns_desc.to_string();
+            } else {
+                desc = format!("{ns_desc} {desc}");
+            }
+        }
+    }
+    let mut schema = find_top_level_value(target, "parameters")
+        .or_else(|| find_top_level_value(target, "input_schema"))
+        .unwrap_or("{}")
+        .to_string();
+    if schema == "{}" {
+        let ttype = parse_top_str(obj, "type").unwrap_or_default().to_ascii_lowercase();
+        if ttype.starts_with("computer_") {
+            let w = parse_top_f32(obj, "display_width_px").map(|v| v as i32).unwrap_or(1024);
+            let h = parse_top_f32(obj, "display_height_px").map(|v| v as i32).unwrap_or(768);
+            if desc.is_empty() {
+                desc = format!("Control the computer GUI ({w}x{h} display): mouse click/move/scroll, keyboard typing/keys, screenshot.");
+            }
+            schema = r#"{"type":"object","properties":{"action":{"type":"string","enum":["screenshot","left_click","right_click","double_click","middle_click","mouse_move","left_click_drag","type","key","scroll","wait"]},"coordinate":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}},"required":["action"]}"#.to_string();
+        } else if ttype.starts_with("bash_") {
+            if desc.is_empty() {
+                desc = "Run a shell command in bash.".to_string();
+            }
+            schema = r#"{"type":"object","properties":{"command":{"type":"string"},"restart":{"type":"boolean"}}}"#.to_string();
+        } else if ttype.starts_with("text_editor_") || ttype.starts_with("str_replace_") {
+            if desc.is_empty() {
+                desc = "View, create, or edit files via exact string replacement.".to_string();
+            }
+            schema = r#"{"type":"object","properties":{"command":{"type":"string","enum":["view","create","str_replace","insert","undo_edit"]},"path":{"type":"string"},"file_text":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"insert_line":{"type":"integer"}},"required":["command","path"]}"#.to_string();
+        }
+    }
+    offered.push(name.clone());
+    defs.push(format!(
+        "{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{schema}}}",
+        json_escape(&name),
+        json_escape(&desc)
+    ));
+}
+
+/// KTV v9.15 Cache-Preserving `tool_choice` + v9.18 Codex `type:"namespace"` flattening:
+/// keeps token-0 `system_tools_block` 100% BIT-IDENTICAL across `auto` / `none` / `required` / named `tool_choice`
+/// and places `tail_choice_note` at the end of `messages` so switching `tool_choice` preserves 99.9% KV cache!
 fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<String>, bool)> {
     let tval = find_top_level_value(body, "tools")?;
     let bytes = tval.as_bytes();
@@ -3125,42 +3197,27 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
         if bytes[i] == b'{' {
             let Some(end) = skip_json_value(bytes, i) else { break };
             let obj = &tval[i..end];
-            // OpenAI style: {"type":"function","function":{"name":...,"description":...,"parameters":...}}
-            // Anthropic / Responses style: {"name":...,"description":...,"input_schema":...} or built-in computer_*/bash_*/text_editor_*
-            let target = find_top_level_value(obj, "function").filter(|v| v.starts_with('{')).unwrap_or(obj);
-            if let Some(name) = parse_top_str(target, "name") {
-                let mut desc = parse_top_str(target, "description").unwrap_or_default();
-                let mut schema = find_top_level_value(target, "parameters")
-                    .or_else(|| find_top_level_value(target, "input_schema"))
-                    .unwrap_or("{}")
-                    .to_string();
-                if schema == "{}" {
-                    let ttype = parse_top_str(obj, "type").unwrap_or_default().to_ascii_lowercase();
-                    if ttype.starts_with("computer_") {
-                        let w = parse_top_f32(obj, "display_width_px").map(|v| v as i32).unwrap_or(1024);
-                        let h = parse_top_f32(obj, "display_height_px").map(|v| v as i32).unwrap_or(768);
-                        if desc.is_empty() {
-                            desc = format!("Control the computer GUI ({w}x{h} display): mouse click/move/scroll, keyboard typing/keys, screenshot.");
+            let ttype = parse_top_str(obj, "type").unwrap_or_default().to_ascii_lowercase();
+            if ttype == "namespace" {
+                if let Some(sub_arr) = find_top_level_value(obj, "tools").filter(|v| v.starts_with('[')) {
+                    let ns_name = parse_top_str(obj, "name").unwrap_or_default();
+                    let ns_desc = parse_top_str(obj, "description").unwrap_or_default();
+                    let sb = sub_arr.as_bytes();
+                    let mut j = 1usize;
+                    while j < sb.len() {
+                        while j < sb.len() && (sb[j].is_ascii_whitespace() || sb[j] == b',') { j += 1; }
+                        if j >= sb.len() || sb[j] == b']' { break; }
+                        if sb[j] == b'{' {
+                            let Some(send) = skip_json_value(sb, j) else { break };
+                            push_dsml_tool_obj(&sub_arr[j..send], Some((&ns_name, &ns_desc)), &mut offered, &mut defs);
+                            j = send;
+                        } else {
+                            break;
                         }
-                        schema = r#"{"type":"object","properties":{"action":{"type":"string","enum":["screenshot","left_click","right_click","double_click","middle_click","mouse_move","left_click_drag","type","key","scroll","wait"]},"coordinate":{"type":"array","items":{"type":"integer"}},"text":{"type":"string"}},"required":["action"]}"#.to_string();
-                    } else if ttype.starts_with("bash_") {
-                        if desc.is_empty() {
-                            desc = "Run a shell command in bash.".to_string();
-                        }
-                        schema = r#"{"type":"object","properties":{"command":{"type":"string"},"restart":{"type":"boolean"}}}"#.to_string();
-                    } else if ttype.starts_with("text_editor_") || ttype.starts_with("str_replace_") {
-                        if desc.is_empty() {
-                            desc = "View, create, or edit files via exact string replacement.".to_string();
-                        }
-                        schema = r#"{"type":"object","properties":{"command":{"type":"string","enum":["view","create","str_replace","insert","undo_edit"]},"path":{"type":"string"},"file_text":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"insert_line":{"type":"integer"}},"required":["command","path"]}"#.to_string();
                     }
                 }
-                offered.push(name.clone());
-                defs.push(format!(
-                    "{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{schema}}}",
-                    json_escape(&name),
-                    json_escape(&desc)
-                ));
+            } else {
+                push_dsml_tool_obj(obj, None, &mut offered, &mut defs);
             }
             i = end;
         } else {
@@ -6255,7 +6312,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         }
         ("GET", "/v1/models") => {
             let max_len = state.max_seq_len;
-            let caps = r#""modalities":["text","image"],"capabilities":{"tools":true,"vision":true,"thinking":true,"json_mode":true,"json_schema":true,"streaming":true},"supported_thinking_params":["thinking","enable_thinking","thinking_mode","reasoning_effort","max_thinking_tokens","thinking_budget","chat_template_kwargs"]"#;
+            let caps = r#""modalities":["text","image"],"capabilities":{"tools":true,"vision":true,"thinking":true,"json_mode":true,"json_schema":true,"streaming":true},"supported_thinking_params":["thinking","enable_thinking","thinking_mode","reasoning_effort","max_thinking_tokens","thinking_budget","chat_template_kwargs"],"reasoning_effort_presets":[0,25,50,75,100]"#;
             let resp = if let Some(ref l) = state.engine.lora {
                 let usc = l.user_scale;
                 format!(
@@ -6628,9 +6685,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                         }
                     }
                     if let Some(e) = err_msg {
-                        let is_client = e.starts_with("vision_encode_failed") || e.starts_with("context_length_exceeded") || e.starts_with("invalid_");
+                        let is_ctx = is_context_length_error(&e);
+                        let is_client = e.starts_with("vision_encode_failed") || is_ctx || e.starts_with("invalid_");
                         let status = if is_client { "400 Bad Request" } else { "500 Internal Server Error" };
-                        let code = if e.starts_with("vision_encode_failed") { "invalid_image" } else if e.starts_with("context_length_exceeded") { "context_length_exceeded" } else { "server_error" };
+                        let code = if e.starts_with("vision_encode_failed") { "invalid_image" } else if is_ctx { "context_length_exceeded" } else { "server_error" };
                         write_json(&mut stream, status, &format!("{{\"error\":{{\"message\":\"{}\",\"type\":\"{}\",\"code\":\"{}\"}}}}", json_escape(&e), if is_client { "invalid_request_error" } else { "server_error" }, code));
                         return;
                     }
@@ -6917,7 +6975,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                         }
                     }
                     if let Some(e) = err_msg {
-                        let is_client = e.starts_with("vision_encode_failed") || e.starts_with("context_length_exceeded") || e.starts_with("invalid_");
+                        let is_ctx = is_context_length_error(&e);
+                        let is_client = e.starts_with("vision_encode_failed") || is_ctx || e.starts_with("invalid_");
                         let status = if is_client { "400 Bad Request" } else { "500 Internal Server Error" };
                         let etype = if is_client { "invalid_request_error" } else { "api_error" };
                         write_json(&mut stream, status, &format!("{{\"type\":\"error\",\"error\":{{\"type\":\"{etype}\",\"message\":\"{}\"}}}}", json_escape(&e)));
@@ -7141,9 +7200,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                         }
                     }
                     if let Some(e) = err_msg {
-                        let is_client = e.starts_with("vision_encode_failed") || e.starts_with("context_length_exceeded") || e.starts_with("invalid_");
+                        let is_ctx = is_context_length_error(&e);
+                        let is_client = e.starts_with("vision_encode_failed") || is_ctx || e.starts_with("invalid_");
                         let status = if is_client { "400 Bad Request" } else { "500 Internal Server Error" };
-                        let code = if e.starts_with("vision_encode_failed") { "invalid_image" } else if e.starts_with("context_length_exceeded") { "context_length_exceeded" } else { "server_error" };
+                        let code = if e.starts_with("vision_encode_failed") { "invalid_image" } else if is_ctx { "context_length_exceeded" } else { "server_error" };
                         write_json(&mut stream, status, &format!("{{\"error\":{{\"message\":\"{}\",\"code\":\"{}\"}}}}", json_escape(&e), code));
                         return;
                     }
@@ -7400,6 +7460,15 @@ fn main() {
     install_signal_handlers();
 
     let listener = TcpListener::bind(&addr).expect("failed to bind KTV HTTP listener");
+    #[cfg(target_os = "linux")]
+    {
+        // KTV v9.18: Raise TCP listen backlog from Rust stdlib's hardcoded 128 -> 1024 without extra crate deps.
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn listen(sockfd: i32, backlog: i32) -> i32;
+        }
+        let _ = unsafe { listen(listener.as_raw_fd(), 1024) };
+    }
     let _ = listener.set_nonblocking(true);
     println!("[KTV] RFC 9112 HTTP/SSE server listening on http://{addr}");
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -8019,5 +8088,38 @@ mod wave12k_dsml_tests {
         let (_, scalls) = extract_dsml_tool_calls_checked(sh_tag, &offered);
         assert_eq!(scalls.len(), 1);
         assert_eq!(scalls[0], ("pwsh".to_string(), r#"{"command":"ls -la"}"#.to_string()));
+    }
+
+    #[test]
+    fn test_v918_namespace_tools_and_ctx_err_format() {
+        // 1. Codex 0.180+ type:"namespace" tool flattening + mixed standard function tool
+        let body = r#"{
+            "tools": [
+                {"type": "function", "function": {"name": "exec_cmd", "description": "Run shell", "parameters": {"type": "object"}}},
+                {
+                    "type": "namespace",
+                    "name": "goals",
+                    "description": "Manage goals.",
+                    "tools": [
+                        {"type": "function", "name": "list", "description": "List active goals", "parameters": {"type": "object"}},
+                        {"type": "function", "function": {"name": "goals::update", "description": "Update one", "parameters": {"type": "object"}}}
+                    ]
+                }
+            ]
+        }"#;
+        let (sys_block, tail_note, offered, disabled) = build_dsml_tools_system_block(body).expect("tools block");
+        assert!(!disabled);
+        assert!(tail_note.is_empty());
+        assert_eq!(offered, vec!["exec_cmd", "goals::list", "goals::update"]);
+        assert!(sys_block.contains(r#""name":"goals::list""#));
+        assert!(sys_block.contains("Manage goals. List active goals"));
+        assert!(sys_block.contains(r#""name":"goals::update""#));
+        assert!(!sys_block.contains("goals::goals::update"));
+
+        // 2. Claude Code auto-compaction context-length error format
+        let err = format_context_length_error(263_100, 262_144);
+        assert_eq!(err, "prompt is too long: 263100 tokens > 262144 maximum");
+        assert!(is_context_length_error(&err));
+        assert!(is_context_length_error("context_length_exceeded: legacy"));
     }
 }

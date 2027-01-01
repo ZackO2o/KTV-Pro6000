@@ -58,7 +58,9 @@ HOSTED_TOOL_PREFIXES = (
     "bash", "text_editor", "str_replace", "web_search", "web_fetch",
     "code_execution", "computer", "memory",
 )
-MAX_MEDIA_B64_BYTES = 32 * 1024 * 1024  # KTV 32 MiB Base64/DataURL media cap
+MAX_MEDIA_B64_BYTES = 32 * 1024 * 1024  # KTV 32 MiB new/uncached Base64/DataURL media cap
+SEEN_MEDIA_DIGESTS_CAP = 2048  # Bounded LRU of already-cached image digests across multi-turn sessions
+SEEN_MEDIA_DIGESTS: "collections.OrderedDict[str, None]" = collections.OrderedDict()
 
 STATS_LOCK = threading.Lock()
 STATS = {
@@ -429,11 +431,23 @@ def validate_tool_choice_openai(payload: dict) -> str | None:
         return f"n={n_val} is not supported (must be 1)"
     tc = payload.get("tool_choice")
     tools = payload.get("tools") or []
-    offered = {
-        (t.get("function") or {}).get("name")
-        for t in tools
-        if isinstance(t, dict) and isinstance(t.get("function"), dict)
-    }
+    offered: set[str] = set()
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("type", "")).lower() == "namespace" and isinstance(t.get("tools"), list):
+            ns = str(t.get("name") or "")
+            for sub in t["tools"]:
+                if not isinstance(sub, dict):
+                    continue
+                fn = sub.get("function") if isinstance(sub.get("function"), dict) else sub
+                cn = fn.get("name")
+                if isinstance(cn, str) and cn:
+                    offered.add(cn if ("::" in cn or not ns) else f"{ns}::{cn}")
+        elif isinstance(t.get("function"), dict) and t["function"].get("name"):
+            offered.add(t["function"]["name"])
+        elif isinstance(t.get("name"), str) and t["name"]:
+            offered.add(t["name"])
     if isinstance(tc, dict) and tc.get("type") == "function":
         want = (tc.get("function") or {}).get("name")
         if want and want not in offered:
@@ -740,9 +754,37 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
     return f"lg=p{detected_p}{'_HARD' if hard_break else '_SOFT'}(n={eff_same_n})"
 
 
+def _check_uncached_media_budget(blobs: list[str], err_prefix: str, record_seen: bool = True) -> str | None:
+    """KTV v9.18: Deduplicate repeated images and charge only newly-seen (uncached) unique blobs
+    against MAX_MEDIA_B64_BYTES so long multi-turn sessions with cached screenshots don't trip 413."""
+    if not blobs:
+        return None
+    req_unique: dict[str, int] = {}
+    for b in blobs:
+        dig = hashlib.sha256(b.encode("ascii", errors="ignore")).hexdigest()[:24]
+        if dig not in req_unique:
+            req_unique[dig] = len(b)
+    uncached_bytes = 0
+    with STATS_LOCK:
+        for dig, blen in req_unique.items():
+            if dig in SEEN_MEDIA_DIGESTS:
+                SEEN_MEDIA_DIGESTS.move_to_end(dig)
+            else:
+                uncached_bytes += blen
+        if uncached_bytes > MAX_MEDIA_B64_BYTES:
+            return f"{err_prefix} exceeds 32 MiB uncached cap ({uncached_bytes} bytes)"
+        if record_seen:
+            for dig in req_unique:
+                SEEN_MEDIA_DIGESTS[dig] = None
+                SEEN_MEDIA_DIGESTS.move_to_end(dig)
+            while len(SEEN_MEDIA_DIGESTS) > SEEN_MEDIA_DIGESTS_CAP:
+                SEEN_MEDIA_DIGESTS.popitem(last=False)
+    return None
+
+
 def check_media_budget_openai(messages: list) -> str | None:
-    """KTV Enforce 32 MiB Base64/DataURL media budget cap per request."""
-    total_b64 = 0
+    """KTV Enforce 32 MiB uncached Base64/DataURL media budget cap per request."""
+    blobs: list[str] = []
     for m in messages:
         c = m.get("content")
         if not isinstance(c, list):
@@ -753,10 +795,8 @@ def check_media_budget_openai(messages: list) -> str | None:
             if blk.get("type") in ("image_url", "video_url"):
                 u = (blk.get("image_url") or blk.get("video_url") or {}).get("url", "")
                 if isinstance(u, str) and u.startswith("data:"):
-                    total_b64 += len(u)
-    if total_b64 > MAX_MEDIA_B64_BYTES:
-        return f"Media payload exceeds 32 MiB cap ({total_b64} bytes)"
-    return None
+                    blobs.append(u)
+    return _check_uncached_media_budget(blobs, "Media payload")
 
 
 def deterministic_thinking_sig(text: str) -> str:
@@ -772,7 +812,7 @@ def validate_anthropic_request(req: dict, require_max_tokens: bool = True) -> tu
     msgs = req.get("messages")
     if not isinstance(msgs, list) or not msgs:
         return 400, "messages must be a non-empty list"
-    total_b64 = 0
+    blobs: list[str] = []
     for m in msgs:
         if not isinstance(m, dict):
             return 400, "each message must be an object"
@@ -790,14 +830,15 @@ def validate_anthropic_request(req: dict, require_max_tokens: bool = True) -> tu
                         data = src.get("data")
                         if not isinstance(data, str) or not data:
                             return 400, "malformed base64 image block: missing data"
-                        total_b64 += len(data)
-                        if total_b64 > MAX_MEDIA_B64_BYTES:
-                            return 413, f"Anthropic image payload exceeds 32 MiB cap ({total_b64} bytes)"
+                        blobs.append(data)
                     elif stype == "url":
                         if not isinstance(src.get("url"), str) or not src.get("url"):
                             return 400, "malformed url image block: missing url"
                     else:
                         return 400, f"unsupported image source type: {stype!r}"
+    media_err = _check_uncached_media_budget(blobs, "Anthropic image payload", record_seen=require_max_tokens)
+    if media_err:
+        return 413, media_err
     for t in req.get("tools") or []:
         if not isinstance(t, dict):
             return 400, "each tool must be an object"
@@ -1499,7 +1540,19 @@ class GatewayHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             if resp.status != 200:
                 err_txt = resp.read().decode("utf-8", errors="replace")
-                self._send_json(resp.status, {"type": "error", "error": {"type": "api_error", "message": err_txt}})
+                err_msg = err_txt
+                try:
+                    parsed_err = json.loads(err_txt)
+                    if isinstance(parsed_err, dict):
+                        inner = parsed_err.get("error")
+                        if isinstance(inner, dict) and isinstance(inner.get("message"), str):
+                            err_msg = inner["message"]
+                        elif isinstance(inner, str):
+                            err_msg = inner
+                except Exception:
+                    pass
+                err_type = "invalid_request_error" if 400 <= resp.status < 500 else "api_error"
+                self._send_json(resp.status, {"type": "error", "error": {"type": err_type, "message": err_msg}})
                 _log_access(cip, "/v1/messages", resp.status, int(is_stream), t0=t0, err="BackendHTTP")
                 return
 
