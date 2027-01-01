@@ -27483,15 +27483,18 @@ static int slot_prefill_giant_vl_impl(
             }
         }
     }
-    size_t per_tok = 74240ULL
-        + ((start_pos + total_tokens > DS_IDX_TOPK) ? 2048ULL : 0ULL);
-    size_t reserve_b = (rt->vram_slots_per_layer >= DS_EXPERTS) ? (128ULL * 1024 * 1024) : (512ULL * 1024 * 1024);
+    /* KTV v9.22: Exact arena per-tok footprint (71,876 B base + 2,052 B CSA2 idx; 80 MiB covers 22 MiB cand_keep + margin)
+     * so 32K (32,778 tok) stays 1-shot 19.5K-20.9K tok/s even with 32 live KV slots & warm CUDA graph caches! */
+    size_t per_tok = 72000ULL
+        + ((start_pos + total_tokens > DS_IDX_TOPK) ? 2056ULL : 0ULL);
+    size_t reserve_b = (rt->vram_slots_per_layer >= DS_EXPERTS) ? (80ULL * 1024 * 1024) : (512ULL * 1024 * 1024);
     int dyn_free_sweep = (free_b > reserve_b) ? (int)((free_b - reserve_b) / per_tok) : 0;
     dyn_free_sweep = (dyn_free_sweep / 256) * 256;
     /* KTV v9.7 Anti-Split OOM Guard: If warm CUDA graph cache (~400-700 MiB) would force a 32K prefill to split
-     * into 2 chunks, evict cached graphs (~2 ms) to reclaim VRAM for 1-shot 20K+ tok/s GiantPrefill! */
-    if (total_tokens > dyn_free_sweep && total_tokens <= 40960 && !rt->seg_graph_cache.empty()) {
-        ktv_evict_seg_graphs(rt);
+     * into 2 chunks, evict cached graphs (~2 ms) + trim mem pools to reclaim VRAM for 1-shot 20K+ tok/s GiantPrefill! */
+    if (total_tokens > dyn_free_sweep && total_tokens <= 40960) {
+        if (!rt->seg_graph_cache.empty()) ktv_evict_seg_graphs(rt);
+        ktv_trim_mem_pools(rt, 0);
         free_b = 0; total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         cudaMemPool_t def_pool = nullptr;

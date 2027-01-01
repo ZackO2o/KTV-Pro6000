@@ -754,7 +754,7 @@ impl ActiveSlot {
             (5usize, 15usize, 0.065f64)
         } else {
             let max_g = (256 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
-            let c = if concurrency >= 8 { 0.085f64 } else { 0.045f64 };
+            let c = if concurrency >= 12 { 0.085f64 } else { 0.045f64 };
             (max_g.min(5), max_g, c)
         };
         let want_short = Self::expected_spec_rate(p, short_w, cost) > 1.10 * Self::expected_spec_rate(p, long_w, cost);
