@@ -84,10 +84,30 @@ Every release binary must pass **100% of automated Rust unit tests (`12/12`)** a
 | **`Uncensored-3Domains`** | Security YARA / historical essay / noir fiction → 3/3 direct complete output (`0` refusals) | **PASS** |
 | **Rust Unit Tests & Build** | `cargo test --bin ktv-server` (`12/12`) + `nvcc sm_120a` (`0` warnings) + `XID_COUNT=0` | **PASS** |
 
-### Latest `v9.23` Upgrade Highlights (`+0 B` VRAM, `100%` Wire-Compatible)
+### Latest `v9.24` Production Concurrency & Honest Benchmark Upgrade (`+0 B` VRAM, `36/36` Gates)
 
-- **Wave A — Activation-Weighted Energy-Preserving `KTV-VQ4D-10bA` Quantizer (`csrc/tools/ktv_pack_vq4d.cu`)**: Exact Hessian-weighted energy-preserving UE4M4 scale (`E_Q / E_W = 1.0003` vs `0.9614`), 2-sweep exact 4D block Gauss-Seidel coordinate-descent polishing (`Avg H_Out_SQNR = 14.23 dB`, `L38 = 15.11 dB`), differentiated Ledoit-Wolf damping (`0.25 / 0.28`), dead-group guard, and Linux `POSIX_FADV_DONTNEED` page-cache protection. Improves 6-domain blind NLL to **`0.9844` Pooled (`75.62%` Top-1) / `3.5361` Macro PPL** (and **`-0.0308 nats` / `-3.03%` Macro PPL** on pure MoE A/B) at **`+0 B` VRAM** (`36/36` quality, uncensored & regression gates PASS).
-- **Wave B — On-Chip Fused SM120a FP8-Codebook VQ4D Prefill (`cnt ≤ 32`)**: Eliminates `70.8 MB` FP8 unpack writeback for small/medium prefill expert batches while preserving full-occupancy single-buffered SMEM on all decode kernels (`12/12` SASS `STACK=0 / LOCAL=0`, `LDGSTS=18 / odd_ur=0`, `18/18` unit tests, `XID_COUNT=0`). Delivers **`c1 TTFT = 64 ms` (`-15.8%`)**, **`c32 = 1,168.6 tok/s` (`TTFT 990 ms`, `2.080 tok/J`)**, **`c64 = 1,176.4 tok/s`**, and **`ctx128k USER = 223.8 tok/s` (`ITL P95 = 16.0 ms`)** on official `bmx-suite-1`.
+- **Multi-Slot Autonomous Dual-GPU BAR1 Super-Graphs + 4× Split-K Tensor-Core FlashMLA (`csrc/cuda_sm120/ktv_runtime_sm120.cu`)**:
+  - Upgraded `C=2..128` multi-slot decode from eager per-layer launches (`1,400+` launches + `80× cudaSetDevice` per step) to **35/40-layer Autonomous Dual-GPU BAR1 Super-Graphs** with bounded canonical-shape capture (`gpu0_free_mib = 2,292 MiB` post-`bmx`, `+0 B` static VRAM).
+  - Replaced legacy `C=2..15` scalar SIMT attention (`STACK:32`) and single-CTA `C=16..64` attention with **4× Split-K SM120a BF16-MMA Tensor-Core Multi-Slot FlashMLA + fused direct MXFP8 `O` quantization** (`+0 B` VRAM via existing split-K buffers & `k_attn_splitk_merge`), lifting `ctx32k` to **`238.9 tok/s` (`USER = 27.1 tok/s`, `+15.8%`)** and fresh `C=2..8` by **`+17%` to `+31.9%`**.
+  - Added **1-Graph Pinned Multi-Slot D-Spark** (zero pageable H2D syncs, dynamic Markov depth), batched async D2H in `run_nvfp4_head_screen_gumbel_varT`, and **Roofline-Optimal Stochastic Multi-Slot Policy** (`C=2..3`: steady `g=2` Super-Graph; `C≥4, T>0`: steady `M==C` Super-Graph with zero KV backup/rollback or D-Spark tax).
+- **Transparent Production vs Benchmark Separation (100% Live Measured on `v9.24`, `XID = 0`, `36/36` Gates, `POOLED NLL = 0.9832 / Macro PPL = 3.5356`)**:
+
+| Workload Category | Scenario (`v9.24`, 2× RTX PRO 6000) | Aggregate TPS | Per-User Decode | TTFT (med / max) | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **Fresh Unique Streaming (`T=0.6`, 0% SpecMem)** | `C=1` ZH Chat (`think=False`) / Code (`T=0.2`) | `213–224` / **`325.6`** | `213–224` / **`325.6`** | `48–65 ms` | Real downstream cold unique prompts |
+| **Fresh Unique Streaming (`T=0.6`, 0% SpecMem)** | `C=1` EN Prose (`T=0.7`) / 16K Context | `162–166` / `166–169` | `162–166` / `166–169` | `47 ms` / `881 ms` | Zero prefix hit, zero SpecMem |
+| **Fresh Unique Streaming (`T=0.6`, 0% SpecMem)** | **`C=2`** / **`C=4`** / **`C=8`** (256 tok) | **`234.2`** / **`313.0`** / **`473.8`** | **`122.2`** / **`79.7`** / **`61.1`** | `53` / `65` / `124 ms` | **`+31.9%` / `+18.8%` / `+17.0%`** vs `v9.23` |
+| **Fresh Unique Streaming (`T=0.6`, 0% SpecMem)** | **`C=16`** / **`C=32`** (256 tok) | **`661.7`** / **`884.5`** | **`43.6`** / **`29.1`** | `313` / `491 ms` | Rock-steady `M==C` BAR1 Super-Graph |
+| **Official `bmx-suite-1` (Cold Nonces, `T=0.0`)** | `c1` / `c8` / `c16` / `c32` / `c64` | `305.7` / `550.6` / `774.9` / **`1,175.6`** / `1,164.1` | `310.8` / `77.2` / `58.5` / `41.9` / `39.2` | `62 ms` (`c1`) · `980 ms` (`c32`) | `7/7 exact`, `c32 = 2.062 tok/J` |
+| **Official `bmx-suite-1` (Long Context, `T=0.0`)** | **`ctx32k`** (`C=16`) / **`ctx128k`** (`C=1`) | **`238.9`** / `85.1` | **`27.1`** / **`215.9`** | `26.1s` / `8.88s` | `ctx32k` **`+15.8%`** via 4× Split-K MMA |
+| **Warm-Cache / SpecMem Peak** | Repeated-prompt `C=16` burst (`v1.0.0` ref) | `1,813 – 2,171` | `113 – 136` | `~90–180 ms` | Warm SpecMem ceiling (not cold production) |
+
+> **Deployment Tip**: When `thinking=true` (default for reasoning models), ~60–70% of generated tokens are spent in `reasoning_content`, so visible answer speed appears ~3× slower than total token TPS. Pass `chat_template_kwargs: {"thinking": false}` for instant-reply chat/coding UX.
+
+### `v9.23` Upgrade Highlights (`+0 B` VRAM, `100%` Wire-Compatible)
+
+- **Wave A — Activation-Weighted Energy-Preserving `KTV-VQ4D-10bA` Quantizer (`csrc/tools/ktv_pack_vq4d.cu`)**: Exact Hessian-weighted energy-preserving UE4M4 scale (`E_Q / E_W = 1.0003` vs `0.9614`), 2-sweep exact 4D block Gauss-Seidel coordinate-descent polishing (`Avg H_Out_SQNR = 14.23 dB`, `L38 = 15.11 dB`), differentiated Ledoit-Wolf damping (`0.25 / 0.28`), dead-group guard, and Linux `POSIX_FADV_DONTNEED` page-cache protection.
+- **Wave B — On-Chip Fused SM120a FP8-Codebook VQ4D Prefill (`cnt ≤ 32`)**: Eliminates `70.8 MB` FP8 unpack writeback for small/medium prefill expert batches while preserving full-occupancy single-buffered SMEM on all decode kernels (`12/12` SASS `STACK=0 / LOCAL=0`, `LDGSTS=18 / odd_ur=0`, `18/18` unit tests, `XID_COUNT=0`).
 
 ---
 
