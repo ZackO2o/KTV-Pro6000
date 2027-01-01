@@ -35,9 +35,17 @@ from urllib.parse import urlsplit
 BILLING_RE = re.compile(r"(?im)^[ \t]*x-anthropic-billing-header:[^\n]*\n?")
 DSML_TAG_RE = re.compile(r"</?[\uFF5C|]DSML[\uFF5C|][^>\n]*>?")
 UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
-ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b")
+ISO_TS_RE = re.compile(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b")
+CLOCK_TS_RE = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b")
+DATE_SLASH_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{4}\b")
 TIME_PAYLOAD_RE = re.compile(r"(\d{4}[-/年]\d{1,2}[-/月]\d{1,2}|\d{1,2}:\d{2}|\d{1,2}时\d{1,2}分)")
 LONG_NUM_RE = re.compile(r"\b\d{10,}\b")
+AUTO_USER_PREFIXES = (
+    "<time-context", "[time-context", "[当前时间",
+    "<system-reminder", "<system_reminder", "<environment_details",
+    "<context", "<reminder", "<attached_files", "<ide_", "<user_info",
+    "[system ", "[auto",
+)
 ROTATING_IMG_RE = re.compile(r"(?i)\b([a-z_-]{2,16})[-_]?\d{3,8}\.(png|jpe?g|webp|log)\b")
 SECRET_RE = re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{12,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})")
 PAGING_KEYS = frozenset({
@@ -406,7 +414,10 @@ def validate_tool_choice_openai(payload: dict) -> str | None:
     return None
 
 
-def _fold_loop_arg(val) -> str:
+COUNTER_TOKEN_RE = re.compile(r"(?i)\b([a-z][a-z0-9_-]{1,28}?)(\d{1,5})(?=[-_.'\"/\s]|$)")
+
+
+def _fold_loop_arg(val, fold_counters: bool = False) -> str:
     """KTV volatile-digit/UUID folding with strict paging-key neutrality."""
     if isinstance(val, dict):
         parts = []
@@ -416,19 +427,21 @@ def _fold_loop_arg(val) -> str:
             if kl in PAGING_KEYS:
                 parts.append(f"{k}={json.dumps(v, sort_keys=True, ensure_ascii=False)}")
             else:
-                parts.append(f"{k}={_fold_loop_arg(v)}")
+                parts.append(f"{k}={_fold_loop_arg(v, fold_counters=fold_counters)}")
         return "{" + ",".join(parts) + "}"
     if isinstance(val, list):
-        return "[" + ",".join(_fold_loop_arg(x) for x in val) + "]"
+        return "[" + ",".join(_fold_loop_arg(x, fold_counters=fold_counters) for x in val) + "]"
     s = str(val)
     s = UUID_RE.sub("<UUID>", s)
     s = ISO_TS_RE.sub("<TS>", s)
     s = ROTATING_IMG_RE.sub(r"\1.<EXT>", s)
     s = LONG_NUM_RE.sub("<NUM>", s)
+    if fold_counters:
+        s = COUNTER_TOKEN_RE.sub(r"\1<N>", s)
     return s
 
 
-def _tool_turn_skeleton(msg: dict) -> str | None:
+def _tool_turn_skeleton(msg: dict, fold_counters: bool = False) -> str | None:
     tcs = msg.get("tool_calls")
     if not isinstance(tcs, list) or not tcs:
         return None
@@ -439,9 +452,9 @@ def _tool_turn_skeleton(msg: dict) -> str | None:
         raw_args = fn.get("arguments", "")
         try:
             parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            folded = _fold_loop_arg(parsed)
+            folded = _fold_loop_arg(parsed, fold_counters=fold_counters)
         except Exception:
-            folded = _fold_loop_arg(raw_args)
+            folded = _fold_loop_arg(raw_args, fold_counters=fold_counters)
         sigs.append(f"{name}({folded})")
     return "|".join(sigs)
 
@@ -451,44 +464,65 @@ def _fold_tool_output(text: str) -> str:
     s = text.strip()[:2048]
     s = UUID_RE.sub("<UUID>", s)
     s = ISO_TS_RE.sub("<TS>", s)
+    s = DATE_SLASH_RE.sub("<DATE>", s)
+    s = CLOCK_TS_RE.sub("<CLK>", s)
     s = LONG_NUM_RE.sub("<NUM>", s)
     return s
 
 
-def apply_cross_turn_loop_guard(messages: list) -> None:
+def _extract_user_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") in ("text", "input_text") and isinstance(b.get("text"), str)
+        )
+    return ""
+
+
+def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> str:
     """
-    KTV CrossTurnLoopGuard:
-    - Detects p=1 (>=4 identical calls with STAGNANT tool outputs, OR >=8 extreme
-      counter-echoing calls) and p=2..4 repeating tool cycles (>=3 periods with
-      stagnant outputs).
-    - Changing tool outputs (e.g. build progress 10%->40%->75%) are treated as real
-      progress and NEVER falsely trigger a pivot!
-    - Ignores automated <time-context> ONLY when it actually carries a date/time
-      payload, and resets on genuine human turns.
-    - Appends pivot notice only to the last message (100% KV prefix cache preserved).
+    KTV CrossTurnLoopGuard v2 (2-Stage Escalation):
+    - Walks trailing tool-call turns transparently across automated client reminders
+      (<system-reminder>, <environment_details>, <time-context>, list blocks, empty user msgs).
+    - Stage 1 (p=1 >=4 stagnant or >=5 identical; p=2..4 >=3*p stagnant):
+      Appends Pivot Notice to last message + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
+    - Stage 2 Hard Circuit-Breaker (p=1 >=6 stagnant or >=7 identical; p=2..4 >=4*p stagnant):
+      Forces `tool_choice="none"` for this turn so a stuck agent is 100% guaranteed to stop looping
+      and summarize blockers to the user!
+    - Changing tool outputs (<5 identical calls) or distinct arguments NEVER false-trigger!
     """
-    turns: list[tuple[str, str]] = []
+    turns: list[tuple[str, str, str]] = []
     pending_tool_outs: list[str] = []
+    break_reason = ""
     for m in reversed(messages):
         role = m.get("role")
         if role == "tool":
             c = m.get("content")
             pending_tool_outs.append(_fold_tool_output(c if isinstance(c, str) else json.dumps(c, ensure_ascii=False)))
         elif role == "assistant":
-            sk = _tool_turn_skeleton(m)
+            sk = _tool_turn_skeleton(m, fold_counters=False)
             if sk is None:
+                break_reason = "asst_no_tc"
                 break
+            sk_cnt = _tool_turn_skeleton(m, fold_counters=True) or sk
             out_sig = hashlib.sha256("\n".join(reversed(pending_tool_outs)).encode("utf-8", errors="replace")).hexdigest()[:16]
-            turns.append((sk, out_sig))
+            turns.append((sk, sk_cnt, out_sig))
             pending_tool_outs = []
-            if len(turns) >= 16:
+            if len(turns) >= 20:
                 break
         elif role == "user":
-            txt = m.get("content") if isinstance(m.get("content"), str) else ""
-            tr = txt.strip()
+            tr = _extract_user_text(m.get("content")).strip()
+            trl = tr.lower()
+            is_empty = not tr
+            is_auto_wrapper = (
+                len(tr) <= 4096
+                and any(trl.startswith(pfx) for pfx in AUTO_USER_PREFIXES)
+                and ("?" not in tr and "？" not in tr)
+            )
             is_auto_time = (
                 len(tr) <= 2048
-                and (tr.startswith("<time-context") or tr.startswith("[time-context") or tr.startswith("[当前时间"))
+                and (trl.startswith("<time-context") or trl.startswith("[time-context") or tr.startswith("[当前时间"))
                 and bool(TIME_PAYLOAD_RE.search(tr))
             )
             is_loop_warn = (
@@ -496,46 +530,97 @@ def apply_cross_turn_loop_guard(messages: list) -> None:
                 and (tr.startswith("You are repeating the exact same tool call") or tr.startswith("You have repeated the exact same tool call"))
                 and ("?" not in tr and "？" not in tr)
             )
-            if is_auto_time or is_loop_warn:
+            if is_empty or is_auto_wrapper or is_auto_time or is_loop_warn:
                 continue
+            break_reason = f"user_len={len(tr)}"
             break
 
     if len(turns) < 4:
-        return
+        return ""
     turns.reverse()
     skels = [t[0] for t in turns]
-    outs = [t[1] for t in turns]
+    skels_cnt = [t[1] for t in turns]
+    outs = [t[2] for t in turns]
 
     detected_p = 0
-    if len(skels) >= 8 and all(s == skels[-1] for s in skels[-8:]):
+    hard_break = False
+    same_tail_n = 0
+    for s in reversed(skels):
+        if s == skels[-1]:
+            same_tail_n += 1
+        else:
+            break
+    same_cnt_n = 0
+    for s in reversed(skels_cnt):
+        if s == skels_cnt[-1]:
+            same_cnt_n += 1
+        else:
+            break
+    # Catch counter-incrementing loops (e.g. `hyatt-recheck45` -> `hyatt-recheck46`) while keeping
+    # short distinct target sweeps (<120 chars with changing outputs) untouched!
+    eff_same_n = same_tail_n
+    if same_cnt_n > eff_same_n and (len(skels[-1]) >= 120 or sum(1 for o in outs[-same_cnt_n:] if o == outs[-1]) >= 4):
+        eff_same_n = same_cnt_n
+
+    if eff_same_n >= 7:
         detected_p = 1
-    else:
-        for p in (1, 2, 3, 4):
-            need = 4 if p == 1 else 3 * p
-            if len(skels) < need:
-                continue
-            tail_s = skels[-need:]
-            tail_o = outs[-need:]
-            pat_s = tail_s[:p]
-            pat_o = tail_o[:p]
-            if all(tail_s[i] == pat_s[i % p] for i in range(need)) and all(tail_o[i] == pat_o[i % p] for i in range(need)):
-                detected_p = p
+        hard_break = True
+    elif eff_same_n >= 5:
+        stag_n = sum(1 for o in outs[-eff_same_n:] if o == outs[-1])
+        if stag_n >= 4 or eff_same_n >= 6:
+            detected_p = 1
+            hard_break = stag_n >= 6 or eff_same_n >= 7
+    if not detected_p:
+        for seq in (skels, skels_cnt):
+            for p in (1, 2, 3, 4):
+                need = 4 if p == 1 else 3 * p
+                if len(seq) < need:
+                    continue
+                tail_s = seq[-need:]
+                tail_o = outs[-need:]
+                pat_s = tail_s[:p]
+                pat_o = tail_o[:p]
+                if all(tail_s[i] == pat_s[i % p] for i in range(need)) and all(tail_o[i] == pat_o[i % p] for i in range(need)):
+                    detected_p = p
+                    hard_need = 6 if p == 1 else 4 * p
+                    if len(seq) >= hard_need:
+                        ht_s = seq[-hard_need:]
+                        ht_o = outs[-hard_need:]
+                        if all(ht_s[i] == pat_s[i % p] for i in range(hard_need)) and all(ht_o[i] == pat_o[i % p] for i in range(hard_need)):
+                            hard_break = True
+                    break
+            if detected_p:
                 break
 
     if not detected_p:
-        return
+        return ""
     inc_stat("loop_guard_pivots")
-    hint = (
-        f"\n[System Pivot Notice: Detected a repeating period-{detected_p} tool-call loop "
-        f"producing stagnant output. Do NOT repeat the same call again; inspect the prior "
-        f"tool output carefully, change parameters/strategy, or summarize what is blocking you.]"
-    )
+    if hard_break and isinstance(payload, dict) and payload.get("tools"):
+        payload["tool_choice"] = "none"
+        hint = (
+            f"\n[System Loop Circuit-Breaker: Detected a repeating period-{detected_p} tool-call loop "
+            f"({eff_same_n} repeated calls) without progress. Tool execution is paused for this turn. "
+            f"Do NOT attempt to call tools; clearly summarize the tool output you already observed, "
+            f"what is failing or stuck, and the exact next step for the user.]"
+        )
+    else:
+        if isinstance(payload, dict):
+            if float(payload.get("temperature", 0.6)) < 0.75:
+                payload["temperature"] = 0.75
+            if float(payload.get("presence_penalty", 0.0)) < 0.4:
+                payload["presence_penalty"] = 0.4
+        hint = (
+            f"\n[System Pivot Notice: Detected a repeating period-{detected_p} tool-call loop "
+            f"producing stagnant output. Do NOT repeat the same call again; inspect the prior "
+            f"tool output carefully, change parameters/strategy, or summarize what is blocking you.]"
+        )
     if messages:
         last = messages[-1]
         if isinstance(last.get("content"), str):
             last["content"] = last["content"] + hint
         elif isinstance(last.get("content"), list):
             last["content"].append({"type": "text", "text": hint})
+    return f"lg=p{detected_p}{'_HARD' if hard_break else '_SOFT'}(n={eff_same_n})"
 
 
 def check_media_budget_openai(messages: list) -> str | None:
@@ -1015,6 +1100,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             _log_access(cip, "/v1/chat/completions", 400, 0, t0=t0, err="InvalidJSON")
             return
 
+        lg_tag = ""
         if isinstance(payload.get("messages"), list):
             media_err = check_media_budget_openai(payload["messages"])
             if media_err:
@@ -1024,7 +1110,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
             strip_system_billing_openai(payload["messages"])
             recall_tool_calls_openai(payload["messages"])
             if len(payload["messages"]) >= 3:
-                apply_cross_turn_loop_guard(payload["messages"])
+                lg_tag = apply_cross_turn_loop_guard(payload["messages"], payload)
         tc_err = validate_tool_choice_openai(payload)
         if tc_err:
             self._send_json(400, {"error": {"message": tc_err, "type": "invalid_request_error"}})
@@ -1200,6 +1286,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 diag += f" sc={sc_val}"
             if dsml_delta:
                 diag += f" dsml={dsml_delta}"
+            if lg_tag:
+                diag += f" {lg_tag}"
             if has_think_tag:
                 diag += " ttag=1"
             _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0, extra=diag)
@@ -1248,7 +1336,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         req_model = req.get("model") or self.server.default_model
         oai_req = anthropic_to_openai(req, self.server.default_model)
         if len(oai_req["messages"]) >= 3:
-            apply_cross_turn_loop_guard(oai_req["messages"])
+            apply_cross_turn_loop_guard(oai_req["messages"], oai_req)
         tc_err = validate_tool_choice_openai(oai_req)
         if tc_err:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": tc_err}})
