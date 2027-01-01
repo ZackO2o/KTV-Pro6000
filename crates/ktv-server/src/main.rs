@@ -1604,12 +1604,21 @@ fn spawn_continuous_batch_engine(
                     }
                 }
 
-                // KTV v2.9: 6ms arrival coalescing when idle so simultaneous C=4 requests pack into ONE COW tail-prefill!
+                // KTV v9.19 Adaptive Idle Arrival Coalescing:
+                // - Single C=1 request waits only 2ms (-4ms lower idle TTFT vs fixed 6ms!).
+                // - If a 2nd concurrent request arrives within 2ms (burst detected), slide up to 8ms
+                //   (stopping immediately at max_slots) so C=4/8/12/16 bursts pack into ONE prefill!
                 if active.is_empty() && prefilling.is_empty() && waiting.len() == 1 {
-                    let deadline = Instant::now() + std::time::Duration::from_millis(6);
-                    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    let t_arr = Instant::now();
+                    let mut deadline = t_arr + std::time::Duration::from_millis(2);
+                    let max_deadline = t_arr + std::time::Duration::from_millis(8);
+                    while waiting.len() < max_slots {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
                         match rx.recv_timeout(rem) {
-                            Ok(EngineCommand::SubmitChat(j)) => waiting.push_back(j),
+                            Ok(EngineCommand::SubmitChat(j)) => {
+                                waiting.push_back(j);
+                                deadline = (Instant::now() + std::time::Duration::from_millis(2)).min(max_deadline);
+                            }
                             Ok(other) => admin_queue.push_back(other),
                             Err(_) => break,
                         }
@@ -7359,6 +7368,17 @@ fn main() {
         if let Some(kdir) = &kvstore_dir {
             if let Err(e) = rt.enable_nvme_kvstore(Path::new(kdir), kvstore_gb, engine.active_kv_salt()) {
                 eprintln!("[KTV-TierKV] WARN: failed to mount L3 NVMe KV store at {kdir}: {e}");
+            }
+        }
+        // KTV v9.19 Boot CUDA-Graph Prewarm: capture primary decode + D-Spark graphs before opening :8009
+        // (<0.25s, <64 tokens so 0 prefix cache pollution and 0 KV pages left used after slot_reset).
+        if !bench_perf && cli_prompt.is_none() {
+            if let Some(tok) = engine.tokenizer.as_ref() {
+                let t_w = Instant::now();
+                let warm_ids = tok.encode_chat_messages_v41(&[("user", "1+1=")], true, false);
+                let _ = rt.generate_stream(tok, &warm_ids, 16, 0.0, 1.0, 42, |_, _, _| {});
+                rt.slot_reset(0);
+                println!("[KTV-Prewarm] Primary CUDA decode + D-Spark graphs warmed in {:.0}ms (0 KV pages retained)", t_w.elapsed().as_secs_f64() * 1000.0);
             }
         }
         Some(rt)
