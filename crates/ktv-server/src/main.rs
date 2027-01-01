@@ -562,6 +562,7 @@ struct ActiveSlot {
     stop_hold: String,
     think_limit: usize,
     in_thinking: bool,
+    just_closed_think: bool,
     think_toks: usize,
     recent_think_toks: Vec<u32>,
     thinking_forced_close: bool,
@@ -627,6 +628,16 @@ impl ActiveSlot {
                     if p < 0.60 { return 3; }
                 }
                 return 5;
+            }
+            /* KTV v9.9 Long-Context Marginal-Cost Cap: at >=16K/64K context, each extra unverified
+             * neural draft token scans full FlashMLA + DSA Indexer; cap neural depth cleanly (while
+             * SAM/SpecMem/EditCopy verified copies remain uncapped!) */
+            let kv_len = self.history.len();
+            if kv_len >= 65_536 {
+                return if p >= 0.72 { 7 } else { 5 };
+            }
+            if kv_len >= 16_384 {
+                return if self.spec_short_mode { 5 } else { 7 };
             }
             if self.spec_short_mode { 5 } else { 60 }
         } else {
@@ -744,6 +755,7 @@ impl ActiveSlot {
             stop_hold: String::new(),
             think_limit,
             in_thinking,
+            just_closed_think: false,
             think_toks: 0,
             recent_think_toks: Vec::with_capacity(256),
             thinking_forced_close: false,
@@ -790,9 +802,11 @@ impl ActiveSlot {
             return true;
         }
         let was_thinking = self.in_thinking;
+        let mut suppress_emit = false;
         if self.in_thinking {
             if *tok == think_close_id {
                 self.in_thinking = false;
+                self.just_closed_think = true;
             } else {
                 self.think_toks += 1;
                 self.recent_think_toks.push(*tok);
@@ -882,17 +896,32 @@ impl ActiveSlot {
                     *tok = think_close_id;
                     self.think_toks = self.think_toks.saturating_sub(1);
                     self.in_thinking = false;
+                    self.just_closed_think = true;
                     self.thinking_forced_close = true;
                     self.thinking_close_reason = if loop_hit { 2 } else { 1 };
                     self.forced_close_cooldown = 2;
                 }
             }
-        } else if self.answer_runaway.observe(*tok, (self.emitted_text.matches("```").count() & 1) == 1, self.job.max_tokens) {
-            self.loop_break = true;
-            self.stopped_by_stop_seq = true;
-            return true;
+        } else {
+            // KTV v9.9 Double-</think> Stray Tag Guard: if model emits a duplicate `</think>` immediately
+            // after closing thinking, suppress forwarding it to the client (and stop_hold) while keeping KV exact!
+            if self.just_closed_think {
+                if *tok == think_close_id {
+                    suppress_emit = true;
+                } else {
+                    self.just_closed_think = false;
+                }
+            }
+            if !suppress_emit && self.answer_runaway.observe(*tok, (self.emitted_text.matches("```").count() & 1) == 1, self.job.max_tokens) {
+                self.loop_break = true;
+                self.stopped_by_stop_seq = true;
+                return true;
+            }
         }
         self.generated_count += 1;
+        if suppress_emit {
+            return self.generated_count >= self.job.max_tokens;
+        }
         let mut bytes = Vec::with_capacity(16);
         tokenizer.decode_bytes(&[*tok], &mut bytes);
         if !was_thinking {

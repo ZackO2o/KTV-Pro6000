@@ -7,6 +7,7 @@
 //!    Draft-invariant exact target distribution sampling for both T=0 (BINV=1) and T>0.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 #[derive(Default, Clone)]
@@ -18,11 +19,15 @@ struct SamState {
     next: HashMap<u32, usize>,
 }
 
-/// Online Suffix Automaton for zero-cost prompt/output recall on CCD0.
+/// Online Suffix Automaton for zero-cost prompt/output recall on CCD0,
+/// enhanced with KTV Wave-15 Edit-Resync cursor tracking (zero extra allocations, O(48) resync
+/// across single-token edits and line-number gutters during whole-file code rewrites!).
 pub struct SuffixAutomaton {
     states: Vec<SamState>,
     last: usize,
     tokens: Vec<u32>,
+    edit_cursor: AtomicUsize,
+    edit_streak: AtomicU8,
 }
 
 impl SuffixAutomaton {
@@ -39,6 +44,8 @@ impl SuffixAutomaton {
             states,
             last: 0,
             tokens: Vec::with_capacity(reserve_tokens),
+            edit_cursor: AtomicUsize::new(usize::MAX),
+            edit_streak: AtomicU8::new(0),
         }
     }
 
@@ -131,6 +138,9 @@ impl SuffixAutomaton {
             if let Some(ep) = best_ep {
                 let start = ep + 1;
                 let end = (start + max_ext).min(self.tokens.len());
+                self.edit_cursor.store(start, Ordering::Relaxed);
+                let prev_s = self.edit_streak.load(Ordering::Relaxed);
+                self.edit_streak.store(prev_s.saturating_add(1).min(8), Ordering::Relaxed);
                 return (self.tokens[start..end].to_vec(), cur_len);
             }
             let lnk = s.link;
@@ -139,6 +149,34 @@ impl SuffixAutomaton {
             }
             st = lnk as usize;
             cur_len = self.states[st].len;
+        }
+        // KTV Wave-15 EditCopy Resync: when actively copying (streak >= 2) and a local edit or
+        // line-number gutter breaks exact suffix matching, re-anchor on the last 2 query tokens
+        // within a bounded 48-token forward window of the active copy cursor (O(48), 0 allocs!).
+        let streak = self.edit_streak.load(Ordering::Relaxed);
+        let cur = self.edit_cursor.load(Ordering::Relaxed);
+        if streak >= 2 && cur != usize::MAX && query.len() >= 2 {
+            let safe_end = self.tokens.len().saturating_sub(query.len().max(2));
+            if cur + 2 < safe_end {
+                let q0 = query[query.len() - 2];
+                let q1 = query[query.len() - 1];
+                let scan_end = (cur + 48).min(safe_end - 1);
+                for w in cur..scan_end {
+                    if self.tokens[w] == q0 && self.tokens[w + 1] == q1 {
+                        let start = w + 2;
+                        let end = (start + max_ext.min(16)).min(self.tokens.len());
+                        if start < end {
+                            self.edit_cursor.store(start, Ordering::Relaxed);
+                            return (self.tokens[start..end].to_vec(), min_match);
+                        }
+                    }
+                }
+            }
+            let next_streak = streak.saturating_sub(1);
+            self.edit_streak.store(next_streak, Ordering::Relaxed);
+            if next_streak == 0 {
+                self.edit_cursor.store(usize::MAX, Ordering::Relaxed);
+            }
         }
         (Vec::new(), 0)
     }
@@ -768,5 +806,38 @@ mod tests {
         assert!(sp.propose_pld4(&seq, 4).is_empty());
         let ras = sp.propose_ras(&seq, 4);
         assert!(ras.len() >= 2 && ras[0] == 11 && ras[1] == 6, "RAS missed sibling JSON key: {ras:?}");
+    }
+
+    #[test]
+    fn test_wave15_edit_copy_resync_and_gutter_skip() {
+        let mut sam = SuffixAutomaton::new(128);
+        // Prompt has code with a line-number gutter [900=nl, 901="42", 902=":"] and a variable `old_var`=50
+        let prompt = [
+            10u32, 20, 30, 40, 50, 60, 70, 80,
+            900, 901, 902, 110, 120, 130, 140, 150,
+            // Generated output starts copying:
+            10, 20, 30, 40,
+        ];
+        for &t in &prompt {
+            sam.push(t);
+        }
+        // Step 1 & 2: Establish active copy streak >= 2 via exact SAM matches
+        let (c1, m1) = sam.propose_continuation_with_len(&[10, 20, 30, 40], 4, 8);
+        assert!(m1 >= 4 && c1[0] == 50);
+        let (c2, m2) = sam.propose_continuation_with_len(&[10, 20, 30, 40], 4, 8);
+        assert!(m2 >= 4 && c2[0] == 50);
+        // Step 3: Model edits `50` -> `555` (novel token!), then emits `60, 70` (exact 4-gram broken!)
+        sam.push(555);
+        sam.push(60);
+        sam.push(70);
+        let (c_edit, m_edit) = sam.propose_continuation_with_len(&[40, 555, 60, 70], 4, 8);
+        assert!(m_edit >= 4 && c_edit[0] == 80 && c_edit[1] == 900, "EditCopy failed single-edit resync: {c_edit:?}");
+        // Step 4: Model emits `80, 900(nl)` and SKIPS gutter `901("42"), 902(":")` directly to `110, 120`!
+        sam.push(80);
+        sam.push(900);
+        sam.push(110);
+        sam.push(120);
+        let (c_gut, m_gut) = sam.propose_continuation_with_len(&[80, 900, 110, 120], 4, 8);
+        assert!(m_gut >= 4 && c_gut[0] == 130 && c_gut[1] == 140, "EditCopy failed gutter skip: {c_gut:?}");
     }
 }

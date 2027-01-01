@@ -756,10 +756,11 @@ def anthropic_to_openai(req: dict, default_model: str) -> dict:
     tcfg = req.get("thinking")
     if tcfg is False or (isinstance(tcfg, dict) and tcfg.get("type") == "disabled"):
         oai["reasoning_effort"] = "none"
-    elif isinstance(tcfg, dict) and tcfg.get("type") == "enabled":
-        if "reasoning_effort" in req:
-            oai["reasoning_effort"] = req["reasoning_effort"]
-            normalize_thinking_openai(oai)
+    elif isinstance(tcfg, dict) and str(tcfg.get("type", "")).lower() in ("enabled", "adaptive"):
+        oai["reasoning_effort"] = req.get("reasoning_effort", "high")
+        if isinstance(tcfg.get("budget_tokens"), (int, float)):
+            oai["max_thinking_tokens"] = max(0, int(tcfg["budget_tokens"]))
+        normalize_thinking_openai(oai)
     elif "reasoning_effort" in req:
         oai["reasoning_effort"] = req["reasoning_effort"]
         normalize_thinking_openai(oai)
@@ -1263,6 +1264,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
                 ptok = usage.get("prompt_tokens", 0)
                 stop_reason_out = "stop_sequence" if matched_stop else map_stop_reason(ch.get("finish_reason"), bool(tcs))
+                anth_usage = {
+                    "input_tokens": max(0, ptok - cached),
+                    "cache_read_input_tokens": cached,
+                    "cache_creation_input_tokens": 0,
+                    "output_tokens": usage.get("completion_tokens", 0),
+                }
+                rtok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+                if rtok:
+                    anth_usage["output_tokens_details"] = {"thinking_tokens": rtok}
                 anth = {
                     "id": msg_id,
                     "type": "message",
@@ -1271,15 +1281,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     "content": blocks,
                     "stop_reason": stop_reason_out,
                     "stop_sequence": matched_stop if matched_stop else None,
-                    "usage": {
-                        "input_tokens": max(0, ptok - cached),
-                        "cache_read_input_tokens": cached,
-                        "cache_creation_input_tokens": 0,
-                        "output_tokens": usage.get("completion_tokens", 0),
-                    },
+                    "usage": anth_usage,
                 }
                 self._send_json(200, anth)
-                rtok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
                 _log_access(cip, "/v1/messages", 200, 0, pt=ptok, cached=cached, ct=usage.get("completion_tokens", 0), rtok=rtok, fin=stop_reason_out, t0=t0)
                 return
 
@@ -1432,14 +1436,17 @@ class GatewayHandler(BaseHTTPRequestHandler):
             ct = final_usage.get("completion_tokens", 0)
             rtok = (final_usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
             sr_out = map_stop_reason(finish_reason, bool(tool_blocks))
+            delta_usage = {
+                "input_tokens": max(0, ptok - cached),
+                "cache_read_input_tokens": cached,
+                "output_tokens": ct,
+            }
+            if rtok:
+                delta_usage["output_tokens_details"] = {"thinking_tokens": rtok}
             self._write_anthropic_event("message_delta", {
                 "type": "message_delta",
                 "delta": {"stop_reason": sr_out, "stop_sequence": None},
-                "usage": {
-                    "input_tokens": max(0, ptok - cached),
-                    "cache_read_input_tokens": cached,
-                    "output_tokens": ct,
-                },
+                "usage": delta_usage,
             })
             self._write_anthropic_event("message_stop", {"type": "message_stop"})
             _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0)

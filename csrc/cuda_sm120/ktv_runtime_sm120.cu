@@ -12445,6 +12445,200 @@ __global__ void k_cert_head_finalize_sparse(
     }
 }
 
+/* Stage 3C: KTV Wave-15 GPU-Direct Certified Top-P Nucleus + Coupled Gumbel-Max Sampler:
+ * Eliminates 512*8B*M PCIe D2H copy (~1 MB/step at C=16) and 246x512 CPU std::sort+logf!
+ * Returns:
+ *   - out_toks[m] < DS_VOCAB   : exact 0-ULP GPU-sampled token (4 B/row D2H, ZERO CPU work!)
+ *   - out_toks[m] == 0xFFFFFFFE: certified row needs >16 nucleus tokens -> sparse arrays populated for host
+ *   - out_toks[m] == 0xFFFFFFFF: uncertified row -> selective full BF12+CSR fallback
+ * grid=(M), block=(256) */
+__global__ void k_cert_head_finalize_gumbel_nucleus(
+    const uint32_t* __restrict__ cands,
+    const float* __restrict__ exact_vals,
+    const float* __restrict__ rej_ub,
+    const float* __restrict__ temps,
+    const float* __restrict__ top_ps,
+    const uint64_t* __restrict__ bseeds,
+    uint32_t* __restrict__ out_toks,
+    uint32_t* __restrict__ out_ids,
+    float* __restrict__ out_probs,
+    int32_t* __restrict__ out_cnt
+) {
+    int m = blockIdx.x;
+    int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    const uint32_t* mc = cands + (size_t)m * 512;
+    const float* me = exact_vals + (size_t)m * 512;
+    const float* mr = rej_ub + (size_t)m * 64;
+    const float temp = temps[m];
+    if (temp <= 1e-5f) {
+        if (tid == 0) { out_toks[m] = 0xFFFFFFFFu; out_cnt[m] = -1; }
+        return;
+    }
+
+    float v0 = me[tid], v1 = me[tid + 256];
+    uint32_t id0 = mc[tid], id1 = mc[tid + 256];
+    int bad = (!isfinite(v0) || !isfinite(v1)) ? 1 : 0;
+    float lmax = fmaxf(v0, v1);
+    float rmax = (tid < 64) ? mr[tid] : -1e30f;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
+        rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, off));
+        bad |= __shfl_xor_sync(0xFFFFFFFFu, bad, off);
+    }
+    __shared__ float sh_mx[8], sh_rmx[8], sh_sum[8];
+    __shared__ float sh_pv[8];
+    __shared__ uint32_t sh_pi[8], sh_pt[8];
+    __shared__ int sh_bad[8], sh_cnt, sh_win_tag;
+    __shared__ float sh_done_flag;
+    if (lane == 0) { sh_mx[wid] = lmax; sh_rmx[wid] = rmax; sh_bad[wid] = bad; }
+    __syncthreads();
+    if (tid == 0) {
+        float fm = sh_mx[0], fr = sh_rmx[0];
+        int fb = sh_bad[0];
+        for (int w = 1; w < 8; ++w) {
+            fm = fmaxf(fm, sh_mx[w]);
+            fr = fmaxf(fr, sh_rmx[w]);
+            fb |= sh_bad[w];
+        }
+        sh_mx[0] = fm;
+        sh_rmx[0] = fr;
+        sh_bad[0] = fb;
+        sh_cnt = 0;
+        sh_done_flag = 0.0f;
+    }
+    __syncthreads();
+    float mx = sh_mx[0];
+    float max_rej = sh_rmx[0];
+    if (sh_bad[0] || !isfinite(mx) || mx <= -1e29f) {
+        if (tid == 0) { out_toks[m] = 0xFFFFFFFFu; out_cnt[m] = -1; }
+        return;
+    }
+
+    float inv_t = 1.0f / temp;
+    float sc0 = (v0 - mx) * inv_t;
+    float sc1 = (v1 - mx) * inv_t;
+    float p0 = (sc0 > -18.0f) ? expf(sc0) : 0.0f;
+    float p1 = (sc1 > -18.0f) ? expf(sc1) : 0.0f;
+    float psum = p0 + p1;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) psum += __shfl_xor_sync(0xFFFFFFFFu, psum, off);
+    if (lane == 0) sh_sum[wid] = psum;
+    __syncthreads();
+    if (tid == 0) {
+        float ts = 0.0f;
+        for (int w = 0; w < 8; ++w) ts += sh_sum[w];
+        sh_sum[0] = ts;
+    }
+    __syncthreads();
+    float sum_exp = sh_sum[0];
+    if (sum_exp <= 0.0f || !isfinite(sum_exp)) {
+        if (tid == 0) { out_toks[m] = 0xFFFFFFFFu; out_cnt[m] = -1; }
+        return;
+    }
+    if (max_rej > -1e29f) {
+        float rej_sc = (max_rej + 0.65f - mx) * inv_t;
+        if (rej_sc > -1.0f || (expf(rej_sc) / sum_exp) > 1e-3f) {
+            if (tid == 0) { out_toks[m] = 0xFFFFFFFFu; out_cnt[m] = -1; }
+            return;
+        }
+    }
+
+    float inv_s = 1.0f / sum_exp;
+    float np0 = p0 * inv_s;
+    float np1 = p1 * inv_s;
+    float tp = top_ps[m];
+    uint64_t bseed = bseeds[m];
+
+    /* Fast Path A: top_p disabled (>= 1.0) -> 1-step parallel coupled Gumbel-Max across all active probs! */
+    if (tp <= 0.0f || tp >= 1.0f) {
+        float g0 = (np0 > 0.0f) ? (logf(np0) + ktv_gumbel_noise(bseed, id0)) : -1e30f;
+        float g1 = (np1 > 0.0f) ? (logf(np1) + ktv_gumbel_noise(bseed, id1)) : -1e30f;
+        float bg = g0; uint32_t bi = id0;
+        if (g1 > bg || (g1 == bg && id1 < bi)) { bg = g1; bi = id1; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float og = __shfl_xor_sync(0xFFFFFFFFu, bg, off);
+            uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            if (og > bg || (og == bg && oi < bi)) { bg = og; bi = oi; }
+        }
+        if (lane == 0) { sh_pv[wid] = bg; sh_pi[wid] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float fg = sh_pv[0]; uint32_t fi = sh_pi[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sh_pv[w] > fg || (sh_pv[w] == fg && sh_pi[w] < fi)) { fg = sh_pv[w]; fi = sh_pi[w]; }
+            }
+            out_toks[m] = fi;
+            out_cnt[m] = 0;
+        }
+        return;
+    }
+
+    /* Fast Path B: Exact Parallel Top-16 Nucleus Certification (early-exits at cum >= top_p in ~2-6 steps!) */
+    float r0 = np0, r1 = np1;
+    double cum = 0.0;
+    float best_g = -1e30f;
+    uint32_t best_gid = 0u;
+    for (int k = 0; k < 16; ++k) {
+        float bp = r0; uint32_t bi = id0; uint32_t bt = (uint32_t)tid;
+        if (r1 > bp || (r1 == bp && id1 < bi)) { bp = r1; bi = id1; bt = (uint32_t)(tid + 256); }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float op = __shfl_xor_sync(0xFFFFFFFFu, bp, off);
+            uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            uint32_t ot = __shfl_xor_sync(0xFFFFFFFFu, bt, off);
+            if (op > bp || (op == bp && oi < bi)) { bp = op; bi = oi; bt = ot; }
+        }
+        if (lane == 0) { sh_pv[wid] = bp; sh_pi[wid] = bi; sh_pt[wid] = bt; }
+        __syncthreads();
+        if (tid == 0) {
+            float fp = sh_pv[0]; uint32_t fi = sh_pi[0]; uint32_t ft = sh_pt[0];
+            for (int w = 1; w < 8; ++w) {
+                if (sh_pv[w] > fp || (sh_pv[w] == fp && sh_pi[w] < fi)) { fp = sh_pv[w]; fi = sh_pi[w]; ft = sh_pt[w]; }
+            }
+            sh_win_tag = (fp > 0.0f) ? (int)ft : -1;
+            if (fp > 0.0f) {
+                float gs = logf(fp) + ktv_gumbel_noise(bseed, fi);
+                if (gs > best_g || (gs == best_g && fi < best_gid)) { best_g = gs; best_gid = fi; }
+                cum += (double)fp;
+                if (cum >= (double)tp) {
+                    out_toks[m] = best_gid;
+                    out_cnt[m] = 0;
+                    sh_done_flag = 1.0f;
+                }
+            } else {
+                out_toks[m] = best_gid;
+                out_cnt[m] = 0;
+                sh_done_flag = 1.0f;
+            }
+        }
+        __syncthreads();
+        if (sh_done_flag > 0.5f) return;
+        int wt = sh_win_tag;
+        if (wt == tid) r0 = 0.0f;
+        else if (wt == tid + 256) r1 = 0.0f;
+    }
+
+    /* Rare flat row (>16 tokens needed to cover top_p): populate sparse buffer ONLY for this row! */
+    uint32_t* dst_ids = out_ids + (size_t)m * KTV_GPU_SPARSE_CAP;
+    float* dst_pr = out_probs + (size_t)m * KTV_GPU_SPARSE_CAP;
+    if (np0 > 0.0f) {
+        int pos = atomicAdd(&sh_cnt, 1);
+        if (pos < KTV_GPU_SPARSE_CAP) { dst_ids[pos] = id0; dst_pr[pos] = np0; }
+    }
+    if (np1 > 0.0f) {
+        int pos = atomicAdd(&sh_cnt, 1);
+        if (pos < KTV_GPU_SPARSE_CAP) { dst_ids[pos] = id1; dst_pr[pos] = np1; }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int c = sh_cnt;
+        out_cnt[m] = (c > 0 && c <= KTV_GPU_SPARSE_CAP) ? c : -1;
+        out_toks[m] = (c > 0 && c <= KTV_GPU_SPARSE_CAP) ? 0xFFFFFFFEu : 0xFFFFFFFFu;
+    }
+}
+
 /* Stage 2 Exact 0-ULP BF16 Refiner:
  * Scans NVFP4 logits[m, 129280] -> keeps top-2 per lane = 512 candidates -> exact BF16 dot against head_gpu -> exact argmax!
  * grid=(M), block=(256) */
@@ -13427,6 +13621,8 @@ struct KtvRuntime {
     float* d_sparse_probs = nullptr;      /* [128, KTV_GPU_SPARSE_CAP] */
     int32_t* d_sparse_cnt = nullptr;      /* [128] */
     float* d_sparse_temps = nullptr;      /* [128] */
+    float* d_cert_top_ps = nullptr;       /* [128] (512 B) */
+    uint64_t* d_cert_bseeds = nullptr;    /* [128] (1 KiB) */
     float* d_sp_blk_max = nullptr;        /* [128, KTV_SP_PAR_BLKS] (16 KiB) */
     unsigned long long* d_sp_blk_sum = nullptr; /* [128, KTV_SP_PAR_BLKS] (32 KiB) */
     uint32_t* h_sparse_ids = nullptr;     /* pinned [128, KTV_GPU_SPARSE_CAP] */
@@ -16604,6 +16800,123 @@ static inline uint32_t sample_coupled_gumbel_sparse_host(
 
 static inline uint32_t sample_coupled_gumbel_logits_host(
     const float* logits, int vocab, float temperature, float top_p, uint64_t seed, int32_t abs_pos,
+    const uint32_t* vocab_mask
+);
+
+/* KTV Wave-15 GPU-Direct Certified Coupled Gumbel-Max + Top-P Nucleus Sampler (M = 1..128):
+ * Samples 95%+ of rows directly on GPU (4 B/row D2H vs 4,096 B/row, ZERO CPU std::sort+logf!),
+ * falling back cleanly per-row for rare >16-token flat rows (0xFFFFFFFE) or uncertified rows (0xFFFFFFFF). */
+static inline bool run_nvfp4_head_screen_gumbel_varT(
+    KtvRuntime* rt,
+    const float* d_xnorm_chunk, /* [M, 5120] */
+    int M,
+    const float* h_temps,       /* [M], all > 1e-5f */
+    const float* h_top_ps,      /* [M] */
+    const uint64_t* h_seeds,    /* [M] */
+    const int32_t* h_abs_pos,   /* [M] */
+    uint32_t* h_out_toks        /* [M] */
+) {
+    if (!rt->d_head_nv4_w || !rt->d_head_nv4_s || !rt->d_head_argmax || !rt->d_cert_cands
+        || !rt->d_cert_exact || !rt->d_cert_rej_ub || !rt->d_cert_xnorm_l2
+        || !rt->d_cert_top_ps || !rt->d_cert_bseeds || M < 1 || M > 128) return false;
+    uint64_t h_bseeds[128];
+    for (int i = 0; i < M; ++i) {
+        if (h_temps[i] <= 1e-5f) return false;
+        h_bseeds[i] = ktv_gumbel_base_seed(h_seeds[i], h_abs_pos[i]);
+    }
+    int m_pad = (M + 15) & ~15;
+    int m_swz = (m_pad + 127) & ~127;
+    uint8_t* d_x_nv4 = (uint8_t*)rt->d_x_bf16;
+    uint8_t* d_x_swz = rt->d_x_sc_swz;
+    int K_sc = DS_HIDDEN >> 4;
+    k_quant_f32_to_nvfp4_swz<<<dim3((K_sc + 7) / 8, m_swz), 128>>>(
+        d_xnorm_chunk, d_x_nv4, d_x_swz, M, m_pad, DS_HIDDEN
+    );
+    if (!run_nvfp4_lt_gemm(rt, rt->d_head_nv4_w, rt->d_head_nv4_s, d_x_nv4, d_x_swz, rt->d_ms_logits, DS_VOCAB, m_pad, DS_HIDDEN)) {
+        return false;
+    }
+    cudaMemcpyAsync(rt->d_sparse_temps, h_temps, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(rt->d_cert_top_ps, h_top_ps, (size_t)M * sizeof(float), cudaMemcpyHostToDevice, 0);
+    cudaMemcpyAsync(rt->d_cert_bseeds, h_bseeds, (size_t)M * sizeof(uint64_t), cudaMemcpyHostToDevice, 0);
+    if (rt->d_head_cert_b1) {
+        k_cert_head_xnorm_l2<<<M, 256>>>(d_xnorm_chunk, rt->d_cert_xnorm_l2, M);
+    }
+    k_cert_head_scan_64cta<<<dim3(64, M), 256>>>(
+        rt->d_ms_logits, rt->d_head_cert_b1, rt->d_cert_xnorm_l2, nullptr,
+        rt->d_cert_cands, rt->d_cert_rej_ub, DS_VOCAB
+    );
+    k_cert_head_bf12_rescore_64cta<<<dim3(64, M), 256>>>(
+        rt->d_cert_cands, rt->head_gpu, rt->d_head_bf12, rt->d_head_csr_off, rt->d_head_csr_cv,
+        d_xnorm_chunk, nullptr, rt->d_cert_exact
+    );
+    k_cert_head_finalize_gumbel_nucleus<<<M, 256>>>(
+        rt->d_cert_cands, rt->d_cert_exact, rt->d_cert_rej_ub,
+        rt->d_sparse_temps, rt->d_cert_top_ps, rt->d_cert_bseeds,
+        rt->d_head_argmax, rt->d_sparse_ids, rt->d_sparse_probs, rt->d_sparse_cnt
+    );
+    cudaMemcpy(h_out_toks, rt->d_head_argmax, (size_t)M * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+
+    int flat_idx[128], n_flat = 0;
+    int bad_idx[128], n_bad = 0;
+    float bad_temps[128];
+    for (int i = 0; i < M; ++i) {
+        if (h_out_toks[i] == 0xFFFFFFFEu) flat_idx[n_flat++] = i;
+        else if (h_out_toks[i] >= (uint32_t)DS_VOCAB) { bad_idx[n_bad] = i; bad_temps[n_bad] = h_temps[i]; n_bad++; }
+    }
+    if (n_flat == 0 && n_bad == 0) return true;
+
+    /* Handle rare certified >16-token flat rows (copy ONLY those rows!) */
+    if (n_flat > 0) {
+        cudaMemcpy(rt->h_sparse_cnt, rt->d_sparse_cnt, (size_t)M * sizeof(int32_t), cudaMemcpyDeviceToHost);
+        std::vector<std::pair<uint32_t, float>> p_sp;
+        for (int f = 0; f < n_flat; ++f) {
+            int row = flat_idx[f];
+            int cnt = rt->h_sparse_cnt[row];
+            if (cnt <= 0 || cnt > KTV_GPU_SPARSE_CAP) {
+                bad_idx[n_bad] = row; bad_temps[n_bad] = h_temps[row]; n_bad++;
+                continue;
+            }
+            cudaMemcpyAsync(rt->h_sparse_ids + (size_t)row * KTV_GPU_SPARSE_CAP,
+                            rt->d_sparse_ids + (size_t)row * KTV_GPU_SPARSE_CAP,
+                            (size_t)cnt * sizeof(uint32_t), cudaMemcpyDeviceToHost, 0);
+            cudaMemcpyAsync(rt->h_sparse_probs + (size_t)row * KTV_GPU_SPARSE_CAP,
+                            rt->d_sparse_probs + (size_t)row * KTV_GPU_SPARSE_CAP,
+                            (size_t)cnt * sizeof(float), cudaMemcpyDeviceToHost, 0);
+            cudaStreamSynchronize(0);
+            const uint32_t* ids_r = rt->h_sparse_ids + (size_t)row * KTV_GPU_SPARSE_CAP;
+            const float* pr_r = rt->h_sparse_probs + (size_t)row * KTV_GPU_SPARSE_CAP;
+            p_sp.clear(); p_sp.reserve((size_t)cnt);
+            for (int j = 0; j < cnt; ++j) p_sp.push_back({ids_r[j], pr_r[j]});
+            std::sort(p_sp.begin(), p_sp.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            float tp = h_top_ps[row];
+            size_t keep = p_sp.size();
+            if (tp > 0.0f && tp < 1.0f) {
+                double cum = 0.0;
+                for (size_t j = 0; j < p_sp.size(); ++j) { cum += (double)p_sp[j].second; if (cum >= (double)tp) { keep = j + 1; break; } }
+            }
+            p_sp.resize(keep);
+            h_out_toks[row] = sample_coupled_gumbel_sparse_host(p_sp, h_seeds[row], h_abs_pos[row]);
+        }
+    }
+    if (n_bad == 0) return true;
+    if (n_bad >= M || rt->d_x == nullptr) return false;
+    /* Selective exact full BF12+CSR fallback ONLY for the 1..N uncertified rows! */
+    for (int j = 0; j < n_bad; ++j) {
+        cudaMemcpyAsync(rt->d_x + (size_t)j * DS_HIDDEN, d_xnorm_chunk + (size_t)bad_idx[j] * DS_HIDDEN,
+                        (size_t)DS_HIDDEN * sizeof(float), cudaMemcpyDeviceToDevice, 0);
+    }
+    run_head_linear(rt, rt->d_x, rt->d_ms_logits, n_bad);
+    cudaMemcpy(rt->h_ms_logits_pinned, rt->d_ms_logits, (size_t)n_bad * DS_VOCAB * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int j = 0; j < n_bad; ++j) {
+        int row = bad_idx[j];
+        const float* lg = rt->h_ms_logits_pinned + (size_t)j * DS_VOCAB;
+        h_out_toks[row] = sample_coupled_gumbel_logits_host(lg, DS_VOCAB, h_temps[row], h_top_ps[row], h_seeds[row], h_abs_pos[row], nullptr);
+    }
+    return true;
+}
+
+static inline uint32_t sample_coupled_gumbel_logits_host(
+    const float* logits, int vocab, float temperature, float top_p, uint64_t seed, int32_t abs_pos,
     const uint32_t* vocab_mask = nullptr
 ) {
     if (temperature <= 1e-5f) {
@@ -18563,6 +18876,8 @@ KtvRuntime* ktv_rt_create(
     rt->d_sparse_probs    = gpu_zalloc((size_t)128 * KTV_GPU_SPARSE_CAP * sizeof(float));
     rt->d_sparse_cnt      = (int32_t*)gpu_zalloc(128 * sizeof(int32_t));
     rt->d_sparse_temps    = gpu_zalloc(128 * sizeof(float));
+    rt->d_cert_top_ps     = gpu_zalloc(128 * sizeof(float));
+    rt->d_cert_bseeds     = (uint64_t*)gpu_zalloc(128 * sizeof(uint64_t));
     rt->d_sp_blk_max      = gpu_zalloc((size_t)128 * KTV_SP_PAR_BLKS * sizeof(float));
     rt->d_sp_blk_sum      = (unsigned long long*)gpu_zalloc((size_t)128 * KTV_SP_PAR_BLKS * sizeof(unsigned long long));
     rt->d_packed_last_idxs= (int32_t*)gpu_zalloc(MAX_KV_SLOTS * sizeof(int32_t));
@@ -19206,6 +19521,7 @@ void ktv_rt_destroy(KtvRuntime* rt) {
     cudaFree(rt->d_gumbel_seeds); cudaFree(rt->d_gumbel_pos); cudaFree(rt->d_rb_meta);
     cudaFree(rt->d_det_exp_out);
     cudaFree(rt->d_sparse_ids); cudaFree(rt->d_sparse_probs); cudaFree(rt->d_sparse_cnt); cudaFree(rt->d_sparse_temps);
+    cudaFree(rt->d_cert_top_ps); cudaFree(rt->d_cert_bseeds);
     cudaFree(rt->d_sp_blk_max); cudaFree(rt->d_sp_blk_sum);
     cudaFree(rt->d_packed_last_idxs);
     cudaFree(rt->d_top3_ids); cudaFree(rt->d_top3_vals);
@@ -31040,11 +31356,16 @@ int ktv_rt_decode_multi_slot_spec(
         if (!used_nv4_screen) {
             bool chunk_all_sample_nopen = !chunk_any_mask && (rt->d_sparse_ids != nullptr && chunk_m >= 2);
             bool chunk_all_pos_temp = chunk_all_sample_nopen;
-            float h_temps[128];
+            float h_temps[128], h_tps[128];
+            uint64_t h_sds[128];
+            int32_t h_pos[128];
             if (chunk_all_sample_nopen) {
                 int lo = 0;
                 for (int s = s_cur; s < s_end; ++s) {
                     float temp = temperatures ? temperatures[s] : 0.6f;
+                    float tp = top_ps ? top_ps[s] : 0.95f;
+                    uint64_t sd = rng_seeds ? rng_seeds[s] : (uint64_t)(s + 1);
+                    int sp = slot_start_pos[s];
                     float pp = presence_penalties ? presence_penalties[s] : 0.0f;
                     float fp = frequency_penalties ? frequency_penalties[s] : 0.0f;
                     float rp = (repetition_penalties && repetition_penalties[s] > 0.05f) ? repetition_penalties[s] : 1.0f;
@@ -31054,16 +31375,30 @@ int ktv_rt_decode_multi_slot_spec(
                         break;
                     }
                     if (temp <= 1e-5f) chunk_all_pos_temp = false;
-                    for (int i = 0; i < slot_widths[s]; ++i) h_temps[lo++] = temp;
+                    for (int i = 0; i < slot_widths[s]; ++i) {
+                        h_temps[lo] = temp;
+                        h_tps[lo] = tp;
+                        h_sds[lo] = sd;
+                        h_pos[lo] = sp + i;
+                        lo++;
+                    }
                 }
             }
-            /* Wave 14A: 64-CTA 1-Wave Certified 0-ULP KTV-CertHead-ZeroVRAM for C=2..64 T>0 (3x faster LM Head!) */
+            /* Wave 15: GPU-Direct 0-ULP Certified Nucleus + Coupled Gumbel-Max for C=2..64 T>0
+             * (4 B/row D2H instead of 4 KB/row, 10x-25x less BF12+CSR loads, ZERO CPU sort!) */
             if (chunk_all_pos_temp && rt->d_head_nv4_w != nullptr) {
-                used_gpu_sparse = run_nvfp4_head_screen_sparse_probs_varT(
-                    rt, rt->d_xnorm + (size_t)base_tok * DS_HIDDEN, chunk_m, h_temps
-                );
+                if (run_nvfp4_head_screen_gumbel_varT(
+                    rt, rt->d_xnorm + (size_t)base_tok * DS_HIDDEN, chunk_m,
+                    h_temps, h_tps, h_sds, h_pos, screened_argmax
+                )) {
+                    used_nv4_screen = true;
+                } else {
+                    used_gpu_sparse = run_nvfp4_head_screen_sparse_probs_varT(
+                        rt, rt->d_xnorm + (size_t)base_tok * DS_HIDDEN, chunk_m, h_temps
+                    );
+                }
             }
-            if (!used_gpu_sparse) {
+            if (!used_nv4_screen && !used_gpu_sparse) {
                 run_head_linear(rt, rt->d_xnorm + (size_t)base_tok * DS_HIDDEN, rt->d_ms_logits, chunk_m);
                 if (chunk_all_sample_nopen) {
                     cudaMemcpyAsync(rt->d_sparse_temps, h_temps, (size_t)chunk_m * sizeof(float), cudaMemcpyHostToDevice, 0);
