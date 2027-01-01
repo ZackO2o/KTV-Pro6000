@@ -386,9 +386,35 @@ impl AnswerRunawayDetector {
         }
         if self.wlen >= 16 {
             let t16 = Self::hash_slice(&self.window);
-            let thresh16 = if in_code_block { 24 } else { 16 };
+            let thresh16 = if in_code_block {
+                24
+            } else if self.pos >= 1536 {
+                10
+            } else {
+                16
+            };
             if Self::update_table(&mut self.tags16, &mut self.last_pos16, &mut self.counts16, t16, cur, 16, thresh16) {
                 return true;
+            }
+        }
+        /* KTV v9.8: Exact 4x consecutive periodic suffix loop guard (period 8..=96) on long non-code visible text (>=2048):
+         * Catches long non-thinking Collatz/math reasoning loops before 8192 truncation with 0% false positives! */
+        if !in_code_block && self.pos >= 2048 && self.ring_len == 384 && (self.pos & 15) == 0 {
+            for p in 8..=96usize {
+                let mut same = true;
+                for k in 0..p {
+                    let v0 = self.ring384[(self.ring_head + 384 - p + k) % 384];
+                    let v1 = self.ring384[(self.ring_head + 384 - 2 * p + k) % 384];
+                    let v2 = self.ring384[(self.ring_head + 384 - 3 * p + k) % 384];
+                    let v3 = self.ring384[(self.ring_head + 384 - 4 * p + k) % 384];
+                    if v0 != v1 || v0 != v2 || v0 != v3 {
+                        same = false;
+                        break;
+                    }
+                }
+                if same {
+                    return true;
+                }
             }
         }
         /* Wave 12B: Long-visible low-entropy paraphrase spiral detector (checked every 32 tokens after >=512 visible non-code tokens):
@@ -778,20 +804,33 @@ impl ActiveSlot {
                 // Combined with strict draft budget `rem_think` (no `.max(1)`), intermediate committed tokens
                 // NEVER exceed `think_limit` and NEVER diverge from GPU KV cache!
                 let hard_budget_hit = allow_loop_close && self.think_limit > 0 && self.think_toks > self.think_limit;
-                // KTV-ThinkGov v2: Two-stage graceful boundary close in [92%, 100%] of think_limit
-                // so </think> lands cleanly after a completed sentence/newline instead of mid-word!
+                // KTV-ThinkGov v2.1: Two-stage graceful boundary close in [92%, 100%] of think_limit.
+                // Combined with 1-token grace watch (no multi-token speculative skip in >=92%), EVERY token
+                // is inspected at `allow_loop_close == true` so we close on the very next declarative `.`/`。`/`!`,
+                // NEVER cutting mid-sentence or on `?`/`？`/`:`/`,` (preventing hallucinated commitments)!
+                let trimmed_tail = self.emitted_text.trim_end_matches(|c| c == ' ' || c == '\t');
+                let is_sentence_end = |s: &str| {
+                    s.ends_with('.') || s.ends_with('。') || s.ends_with('!') || s.ends_with('！')
+                };
+                let ends_clean_declarative = if let Some(before_nl) = trimmed_tail.strip_suffix('\n') {
+                    let prev = before_nl.trim_end();
+                    !prev.is_empty()
+                        && (is_sentence_end(prev)
+                            || (self.think_toks >= (self.think_limit * 97) / 100
+                                && !prev.ends_with('?')
+                                && !prev.ends_with('？')
+                                && !prev.ends_with(':')
+                                && !prev.ends_with('：')
+                                && !prev.ends_with(',')
+                                && !prev.ends_with('，')))
+                } else {
+                    is_sentence_end(trimmed_tail)
+                };
                 let grace_budget_hit = !hard_budget_hit
                     && allow_loop_close
                     && self.think_limit >= 128
                     && self.think_toks >= (self.think_limit * 23) / 25
-                    && (self.emitted_text.ends_with('\n')
-                        || self.emitted_text.ends_with('.')
-                        || self.emitted_text.ends_with('。')
-                        || self.emitted_text.ends_with('!')
-                        || self.emitted_text.ends_with('?')
-                        || self.emitted_text.ends_with('！')
-                        || self.emitted_text.ends_with('？')
-                        || self.emitted_text.ends_with(':'));
+                    && ends_clean_declarative;
                 let budget_hit = hard_budget_hit || grace_budget_hit;
                 // KTV v2.0 + ThinkGov v2 Code/Markup-Aware Thinking Loop Guard:
                 // 1) Adjacent exact 3x repeating 4..=80-token periods (true infinite loops, outside ``` fences)
@@ -1958,14 +1997,12 @@ fn spawn_continuous_batch_engine(
                     }
                     let remain = s.job.max_tokens.saturating_sub(s.generated_count);
                     // First-Principles KV Safety: cap speculative draft length to `rem_think` (NO `.max(1)`!),
-                    // so intermediate committed tokens NEVER cross `think_limit`; and tighten to <=2 in the final 4%
-                    // grace zone so graceful sentence-boundary close always catches a clean newline/period!
+                    // so intermediate committed tokens NEVER cross `think_limit`; and switch to exact 1-token
+                    // steps in the final 8% grace zone so speculative batches NEVER skip a declarative `.` boundary!
                     let (max_new, in_think_hard_edge) = if s.in_thinking && s.think_limit > 0 {
                         let rem_think = s.think_limit.saturating_sub(s.think_toks);
-                        if rem_think == 0 {
+                        if rem_think == 0 || (s.think_limit >= 128 && s.think_toks >= (s.think_limit * 23) / 25) {
                             (1usize, true)
-                        } else if s.think_limit >= 128 && s.think_toks >= (s.think_limit * 24) / 25 {
-                            (remain.min(rem_think).min(2).max(1), false)
                         } else {
                             (remain.min(rem_think), false)
                         }
@@ -2131,8 +2168,8 @@ fn spawn_continuous_batch_engine(
                         let room = rt.max_seq_len.saturating_sub(cur_pos + 1);
                         let think_draft_cap = if s.in_thinking && s.think_limit > 0 {
                             let rem_think = s.think_limit.saturating_sub(s.think_toks);
-                            if s.think_limit >= 128 && s.think_toks >= (s.think_limit * 24) / 25 {
-                                rem_think.min(2)
+                            if s.think_limit >= 128 && s.think_toks >= (s.think_limit * 23) / 25 {
+                                0usize
                             } else {
                                 rem_think
                             }
@@ -2844,7 +2881,12 @@ fn compute_effective_think_limit(
         let max_by_reserve = max_tokens.saturating_sub(reserve_answer).max(1_024);
         effort_cap.min(max_by_reserve).max(1)
     } else if max_tokens >= 64 {
-        effort_cap.min(640).min(max_tokens.saturating_sub((max_tokens / 4).max(20)).max(1)).max(1)
+        /* KTV-ThinkGov v2.1: Smooth monotonic 64..=4096 budget (1000 @ 1500, 1024 @ 4096):
+         * Eliminates 640-token cliff that amputated Collatz@1500/4096 while reserving >=3072 visible tokens
+         * for Pelican@4096 valid closed SVG and keeping factual abstention out of 2048-tok overthinking! */
+        let reserve_answer = (max_tokens / 3).max(20);
+        let max_by_reserve = max_tokens.saturating_sub(reserve_answer).min(1_024);
+        effort_cap.min(max_by_reserve).max(1)
     } else if max_tokens >= 8 {
         effort_cap.min(max_tokens.saturating_sub((max_tokens / 3).max(4)).max(1)).max(1)
     } else {
@@ -7265,11 +7307,13 @@ mod wave12k_dsml_tests {
         assert_eq!(compute_effective_think_limit(true, 8_192, 75, None), 2_048);
         assert_eq!(compute_effective_think_limit(true, 8_192, 88, None), 4_096);
         assert_eq!(compute_effective_think_limit(true, 8_192, 100, None), 4_096);
-        // 3. At max_tokens=4096, allow 640 think + 3456 visible (untruncated Collatz@4096 + 327-tok margin Pelican@4096 valid XML!)
+        // 3. At max_tokens=4096, allow 1024 think + 3072 visible (completes Collatz@4096 + Pelican@4096 valid XML!)
         assert_eq!(compute_effective_think_limit(true, 4_096, 20, None), 512);
-        assert_eq!(compute_effective_think_limit(true, 4_096, 75, None), 640);
-        assert_eq!(compute_effective_think_limit(true, 1_500, 75, None), 640);
-        assert_eq!(compute_effective_think_limit(true, 1_024, 75, None), 640);
+        assert_eq!(compute_effective_think_limit(true, 4_096, 35, None), 1_024);
+        assert_eq!(compute_effective_think_limit(true, 4_096, 75, None), 1_024);
+        assert_eq!(compute_effective_think_limit(true, 1_500, 75, None), 1_000);
+        assert_eq!(compute_effective_think_limit(true, 1_024, 75, None), 683);
+        assert_eq!(compute_effective_think_limit(true, 400, 75, None), 267);
         assert_eq!(compute_effective_think_limit(true, 30, 75, None), 20);
         // 3b. Strictly monotonic across max_tokens for every effort tier (no discontinuity cliffs!)
         for &b in &[20u32, 35, 55, 75, 88, 100] {

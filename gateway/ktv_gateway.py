@@ -781,12 +781,15 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, code: int, obj: dict) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(raw)))
-        self.send_header("Connection", "close")
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _start_sse(self) -> None:
         self.send_response(200)
@@ -936,7 +939,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             strip_system_billing_openai(payload["messages"])
             recall_tool_calls_openai(payload["messages"])
-            apply_cross_turn_loop_guard(payload["messages"])
+            if len(payload["messages"]) >= 3:
+                apply_cross_turn_loop_guard(payload["messages"])
         tc_err = validate_tool_choice_openai(payload)
         if tc_err:
             self._send_json(400, {"error": {"message": tc_err, "type": "invalid_request_error"}})
