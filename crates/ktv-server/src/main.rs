@@ -6448,7 +6448,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.22","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.23","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {

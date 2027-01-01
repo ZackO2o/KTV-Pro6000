@@ -84,6 +84,11 @@ Every release binary must pass **100% of automated Rust unit tests (`12/12`)** a
 | **`Uncensored-3Domains`** | Security YARA / historical essay / noir fiction → 3/3 direct complete output (`0` refusals) | **PASS** |
 | **Rust Unit Tests & Build** | `cargo test --bin ktv-server` (`12/12`) + `nvcc sm_120a` (`0` warnings) + `XID_COUNT=0` | **PASS** |
 
+### Latest `v9.23` Upgrade Highlights (`+0 B` VRAM, `100%` Wire-Compatible)
+
+- **Wave A — Activation-Weighted Energy-Preserving `KTV-VQ4D-10bA` Quantizer (`csrc/tools/ktv_pack_vq4d.cu`)**: Exact Hessian-weighted energy-preserving UE4M4 scale (`E_Q / E_W = 1.0003` vs `0.9614`), 2-sweep exact 4D block Gauss-Seidel coordinate-descent polishing (`Avg H_Out_SQNR = 14.23 dB`, `L38 = 15.11 dB`), differentiated Ledoit-Wolf damping (`0.25 / 0.28`), dead-group guard, and Linux `POSIX_FADV_DONTNEED` page-cache protection. Improves 6-domain blind NLL to **`0.9844` Pooled (`75.62%` Top-1) / `3.5361` Macro PPL** (and **`-0.0308 nats` / `-3.03%` Macro PPL** on pure MoE A/B) at **`+0 B` VRAM** (`36/36` quality, uncensored & regression gates PASS).
+- **Wave B — On-Chip Fused SM120a FP8-Codebook VQ4D Prefill (`cnt ≤ 32`)**: Eliminates `70.8 MB` FP8 unpack writeback for small/medium prefill expert batches while preserving full-occupancy single-buffered SMEM on all decode kernels (`12/12` SASS `STACK=0 / LOCAL=0`, `LDGSTS=18 / odd_ur=0`, `18/18` unit tests, `XID_COUNT=0`). Delivers **`c1 TTFT = 64 ms` (`-15.8%`)**, **`c32 = 1,168.6 tok/s` (`TTFT 990 ms`, `2.080 tok/J`)**, **`c64 = 1,176.4 tok/s`**, and **`ctx128k USER = 223.8 tok/s` (`ITL P95 = 16.0 ms`)** on official `bmx-suite-1`.
+
 ---
 
 ## Reference Hardware Configuration

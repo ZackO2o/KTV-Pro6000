@@ -14357,6 +14357,23 @@ static inline void run_expert_gpu1_async(
     int layer_idx = 0
 ) {
     cudaStream_t st = rt->gpu1_stream;
+    /* KTV v9.23: On-chip fused SM120a VQ4D-FP8 prefill for cnt <= 32 (0 B unpack writeback, 3x..6x less DRAM!) */
+    if (rt->vq4d_enabled && rt->vq4d_fp8_enabled && rt->d1_vq4d_cb_f8 != nullptr && cnt > 0 && cnt <= 32
+        && rt->d_gpu1_exp_x_fp8 != nullptr && rt->d_gpu1_x_sc_swz != nullptr
+        && rt->d_gpu1_exp_i_fp8 != nullptr && rt->d_gpu1_w_sc_swz != nullptr) {
+        const uint32_t* cb1_f8 = rt->d1_vq4d_cb_f8 + (size_t)layer_idx * ktv_vq4d::VQ_CB_HALF;
+        const int32_t* d_t = d_toks_g1 + off_e;
+        const float*   d_w = d_wts_g1  + off_e;
+        int n_tiles = (cnt + 15) >> 4;
+        ktv_vq4d::k_gather_rot_bf16_to_vq4d_mxfp8<<<dim3((DS_HIDDEN / 32 + 3) / 4, cnt), 128, 0, st>>>(
+            d_xnorm_g1, d_t, rt->d_gpu1_exp_x_fp8, rt->d_gpu1_x_sc_swz, cnt, DS_HIDDEN);
+        ktv_vq4d::k_vq4d_fp8_prefill_gate_up<<<dim3(DS_INTER / 64, n_tiles), 256, 0, st>>>(
+            eb, cb1_f8, rt->d_gpu1_exp_x_fp8, rt->d_gpu1_x_sc_swz, cnt,
+            rt->d_gpu1_exp_i_fp8, rt->d_gpu1_w_sc_swz);
+        ktv_vq4d::k_vq4d_fp8_prefill_down_scatter<<<dim3(DS_HIDDEN / 64, n_tiles), 128, 0, st>>>(
+            eb, cb1_f8, rt->d_gpu1_exp_i_fp8, rt->d_gpu1_w_sc_swz, d_t, d_w, cnt, d_ffn_out_g1);
+        return;
+    }
     bool use_mxfp8 = ((rt->vq4d_enabled || cnt >= 16) && rt->gpu1_cublas_lt != nullptr && rt->d_gpu1_w_fp8 != nullptr);
     const int step_chunk = use_mxfp8 ? (2 * MAX_BATCH_CHUNK) : 16;
     const bool l2_alias = (use_mxfp8 && rt->vq4d_enabled && cnt <= step_chunk);
@@ -28012,6 +28029,23 @@ static int slot_prefill_giant_vl_impl(
     /* KTV v9.3a: Clean 1-Stream L2-HOT ALIAS 24MB MXFP8 + 8-Warp Unpack on GPU 0 (0 event tax, 0 L2 thrash!) */
     auto run_expert_gpu_async = [&](const uint8_t* eb, int off_e, int cnt, int layer_idx, bool is_cold = false) {
         float alpha = 1.0f, beta = 0.0f;
+        /* KTV v9.23: On-chip fused SM120a VQ4D-FP8 prefill for cnt <= 32 (0 B unpack writeback!) */
+        if (rt->vq4d_enabled && rt->vq4d_fp8_enabled && rt->d0_vq4d_cb_f8 != nullptr
+            && d_calib_H_w2 == nullptr && cnt > 0 && cnt <= 32) {
+            const uint32_t* cb0_f8 = rt->d0_vq4d_cb_f8 + (size_t)layer_idx * ktv_vq4d::VQ_CB_HALF;
+            const int32_t* d_t = d_exp_toks_all + off_e;
+            const float*   d_w = d_exp_wts_all  + off_e;
+            uint8_t* d_x8 = (uint8_t*)rt->d_exp_x_bf16;
+            uint8_t* d_i8 = (uint8_t*)rt->d_exp_i_bf16;
+            int n_tiles = (cnt + 15) >> 4;
+            ktv_vq4d::k_gather_rot_bf16_to_vq4d_mxfp8<<<dim3((DS_HIDDEN / 32 + 3) / 4, cnt), 128>>>(
+                d_xnorm_all, d_t, d_x8, rt->d_x_sc_swz, cnt, DS_HIDDEN);
+            ktv_vq4d::k_vq4d_fp8_prefill_gate_up<<<dim3(DS_INTER / 64, n_tiles), 256>>>(
+                eb, cb0_f8, d_x8, rt->d_x_sc_swz, cnt, d_i8, rt->d_w_sc_swz);
+            ktv_vq4d::k_vq4d_fp8_prefill_down_scatter<<<dim3(DS_HIDDEN / 64, n_tiles), 128>>>(
+                eb, cb0_f8, d_i8, rt->d_w_sc_swz, d_t, d_w, cnt, d_ffn_out_all);
+            return;
+        }
         bool use_mxfp8 = ((rt->vq4d_enabled || cnt >= 16) && rt->cublas_lt != nullptr);
         const int step_chunk = use_mxfp8 ? (2 * MAX_BATCH_CHUNK) : MAX_BATCH_CHUNK;
         const bool l2_alias = (use_mxfp8 && rt->vq4d_enabled && cnt <= step_chunk);
@@ -29667,6 +29701,22 @@ int ktv_rt_prefill_giant_multi_slot(
 
     auto run_expert_gpu_async = [&](const uint8_t* eb, int off_e, int cnt, int layer_idx, bool is_cold = false) {
         float alpha = 1.0f, beta = 0.0f;
+        /* KTV v9.23: On-chip fused SM120a VQ4D-FP8 prefill for cnt <= 32 (0 B unpack writeback!) */
+        if (rt->vq4d_enabled && rt->vq4d_fp8_enabled && rt->d0_vq4d_cb_f8 != nullptr && cnt > 0 && cnt <= 32) {
+            const uint32_t* cb0_f8 = rt->d0_vq4d_cb_f8 + (size_t)layer_idx * ktv_vq4d::VQ_CB_HALF;
+            const int32_t* d_t = d_exp_toks_all + off_e;
+            const float*   d_w = d_exp_wts_all  + off_e;
+            uint8_t* d_x8 = (uint8_t*)rt->d_exp_x_bf16;
+            uint8_t* d_i8 = (uint8_t*)rt->d_exp_i_bf16;
+            int n_tiles = (cnt + 15) >> 4;
+            ktv_vq4d::k_gather_rot_bf16_to_vq4d_mxfp8<<<dim3((DS_HIDDEN / 32 + 3) / 4, cnt), 128>>>(
+                d_xnorm_all, d_t, d_x8, rt->d_x_sc_swz, cnt, DS_HIDDEN);
+            ktv_vq4d::k_vq4d_fp8_prefill_gate_up<<<dim3(DS_INTER / 64, n_tiles), 256>>>(
+                eb, cb0_f8, d_x8, rt->d_x_sc_swz, cnt, d_i8, rt->d_w_sc_swz);
+            ktv_vq4d::k_vq4d_fp8_prefill_down_scatter<<<dim3(DS_HIDDEN / 64, n_tiles), 128>>>(
+                eb, cb0_f8, d_i8, rt->d_w_sc_swz, d_t, d_w, cnt, d_ffn_out_all);
+            return;
+        }
         bool use_mxfp8 = ((rt->vq4d_enabled || cnt >= 16) && rt->cublas_lt != nullptr);
         const int step_chunk = use_mxfp8 ? (2 * MAX_BATCH_CHUNK) : MAX_BATCH_CHUNK;
         const bool l2_alias = (use_mxfp8 && rt->vq4d_enabled && cnt <= step_chunk);
