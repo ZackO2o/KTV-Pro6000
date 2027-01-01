@@ -1108,6 +1108,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             rc_len = 0
             has_think_tag = 0
             sc_val = ""
+            with STATS_LOCK:
+                dsml_before = STATS.get("dsml_sanitized", 0)
             while True:
                 line = resp.readline()
                 if not line:
@@ -1191,9 +1193,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             for slot in tc_acc.values():
                 if slot["id"] and slot["name"]:
                     RECALL_CACHE.record(slot["id"], slot["name"], "".join(slot["args"]))
+            with STATS_LOCK:
+                dsml_delta = STATS.get("dsml_sanitized", 0) - dsml_before
             diag = f"ntools={ntools} th={th_tag} tc={len(tc_acc)} cc={cc_len} rc={rc_len}"
             if sc_val:
                 diag += f" sc={sc_val}"
+            if dsml_delta:
+                diag += f" dsml={dsml_delta}"
             if has_think_tag:
                 diag += " ttag=1"
             _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0, extra=diag)

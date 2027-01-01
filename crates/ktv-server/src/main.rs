@@ -3649,7 +3649,10 @@ fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
         let abs_st = off + rel_st;
         let abs_end = off + rel_end;
         let after = pv_start[abs_end..].trim_start();
+        let dup_param_close = find_dsml_close_tag(after, &["parameter"]).is_some_and(|(p, _)| p == 0)
+            && find_dsml_open_tag(&pv_start[..abs_st], &["parameter"], false).is_none();
         let structural_next = after.is_empty()
+            || dup_param_close
             || find_dsml_param_open_or_fused(after).is_some_and(|(p, _)| p == 0)
             || find_dsml_close_tag(after, &["invoke", "function_calls", "calls"]).is_some_and(|(p, _)| p == 0)
             || find_dsml_open_tag(after, &["invoke"], false).is_some_and(|(p, _)| p == 0);
@@ -4022,12 +4025,22 @@ fn extract_dsml_tool_calls_ex(
         }
         // KTV v9.11: Normalize namespace-prefixed invokes (e.g. `functions::exec`, `default::exec`, `functions.exec`)
         // when the base tool name matches an offered tool!
-        if let Some((_, base)) = nm.rsplit_once("::").or_else(|| nm.rsplit_once('.')) {
-            if offered_tools.iter().any(|o| o == base) {
-                return Some(base.to_string());
+        let base = nm.rsplit_once("::").or_else(|| nm.rsplit_once('.')).map(|(_, b)| b).unwrap_or(nm);
+        if offered_tools.iter().any(|o| o == base) {
+            return Some(base.to_string());
+        }
+        // KTV v9.13: Unique case-insensitive fallback (e.g. `Pwsh` -> `pwsh`, `Bash` -> `bash`)
+        let mut ci_match: Option<&String> = None;
+        for o in offered_tools {
+            if o.eq_ignore_ascii_case(nm) || o.eq_ignore_ascii_case(base) {
+                if ci_match.is_some() {
+                    ci_match = None;
+                    break;
+                }
+                ci_match = Some(o);
             }
         }
-        None
+        ci_match.cloned()
     };
     let mut calls: Vec<(String, String)> = Vec::new();
     let mut clean = String::with_capacity(text.len());
@@ -4127,9 +4140,11 @@ fn extract_dsml_tool_calls_ex(
                         p_cur += p_kw_end + pgt + 1 + after_pclose;
                     }
                     _ => {
-                        // KTV v9.12: If outer `</｜DSML｜ calls>` was explicitly closed and only whitespace remains
-                        // (live 780K prod bug: `</｜DSML｜ parameter>\n</｜DSML｜ calls>`), close invoke cleanly!
-                        if outer_calls_closed && tail.trim().is_empty() {
+                        // KTV v9.12 + v9.13: If outer `</｜DSML｜ calls>` was explicitly closed and no more params/invokes
+                        // remain inside `block`, close invoke cleanly even if stray duplicate close tags or minor trailing
+                        // text appeared between `</｜DSML｜ parameter>` and `</｜DSML｜ calls>`!
+                        let tail_clean = strip_orphan_dsml_close_tags_outside_fence(tail);
+                        if outer_calls_closed && (tail_clean.trim().is_empty() || !kv_pairs.is_empty()) {
                             p_cur = block.len();
                             invoke_closed = true;
                         } else {
@@ -4149,20 +4164,24 @@ fn extract_dsml_tool_calls_ex(
                 break;
             }
         }
+        let mut had_preserved_calls_block = false;
         clean.push_str(prefix_txt);
         if block_calls.is_empty() {
             // Quoted/unoffered/malformed DSML example with zero valid offered tool calls -> preserve as text cleanly!
+            had_preserved_calls_block = true;
             clean.push_str(raw_span);
         } else {
             calls.extend(block_calls);
         }
+        let _ = had_preserved_calls_block;
         rest = next_rest;
     }
     clean.push_str(rest);
 
-    // 1b. Wave 13G: Standalone/bare `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>` outside markdown code fences
-    // (catches models that omit the outer `<｜DSML｜ calls>` wrapper -> extracts valid tool call & prevents raw DSML leak!).
-    if clean.contains("DSML") {
+    // 1b. Wave 13G + KTV v9.13: Standalone/bare `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>` outside markdown code fences
+    // (skip when `clean` already contains an explicit `<｜DSML｜ calls>`/`function_calls` preserved verbatim by Step 1,
+    // so Step 1b NEVER eats an unoffered/malformed wrapped block down to a lone `<｜DSML｜ calls>` tag!).
+    if clean.contains("DSML") && find_dsml_open_tag(&clean, &["function_calls", "calls"], true).is_none() {
         let mut clean_b = String::with_capacity(clean.len());
         let mut rb = clean.as_str();
         let mut in_fence = false;
@@ -4581,6 +4600,15 @@ impl KtvStreamDeltaParser {
                     self.tool_buf.truncate(close_end);
                     let blk = std::mem::take(&mut self.tool_buf);
                     let (rem, calls) = extract_dsml_tool_calls_checked(&blk, &self.offered_tools);
+                    if calls.is_empty() && !blk.is_empty() {
+                        let head: String = blk.chars().take(160).collect();
+                        let tail_chars: Vec<char> = blk.chars().collect();
+                        let tail: String = tail_chars[tail_chars.len().saturating_sub(160)..].iter().collect();
+                        eprintln!(
+                            "[KTV-ToolDiag] kind=closed_block_zero_calls has_tools=true bytes={} tag={} offered={} head={:?} tail={:?}",
+                            blk.len(), self.tool_end_tag, self.offered_tools.len(), head, tail
+                        );
+                    }
                     if !rem.is_empty() {
                         out.push(StreamDelta::Content(rem));
                     }
@@ -7737,5 +7765,17 @@ mod wave12k_dsml_tests {
         assert_eq!(pcalls.len(), 2);
         assert_eq!(pcalls[0], ("read_file".to_string(), r#"{"path":"a.py"}"#.to_string()));
         assert_eq!(pcalls[1], ("pwsh".to_string(), r#"{"command":"ls"}"#.to_string()));
+
+        // 4. Case-insensitive fallback + duplicate closing parameter before `</｜DSML｜ calls>`
+        let noisy = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"Pwsh\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter>\n",
+            "</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (_, ncalls) = extract_dsml_tool_calls_checked(noisy, &offered);
+        assert_eq!(ncalls.len(), 1);
+        assert_eq!(ncalls[0], ("pwsh".to_string(), r#"{"command":"echo ok"}"#.to_string()));
     }
 }
