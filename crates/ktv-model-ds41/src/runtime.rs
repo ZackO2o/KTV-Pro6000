@@ -4090,6 +4090,26 @@ impl KtvLoadedRuntime {
         prompt_ids.len().saturating_sub(best_len)
     }
 
+    /// KTV v9.15: Multimodal-aware uncached suffix estimator using exact image-hashed `cache_keys`
+    /// (prevents 780K multimodal sessions from over-estimating uncached=780K, self-evicting L1, or unloading ViT!).
+    pub fn estimate_uncached_suffix_len_keys(&self, cache_keys: &[u64], lora_scale: f32) -> usize {
+        let scale_bits = lora_scale.to_bits();
+        let req_head = compute_head_digest(cache_keys);
+        let mut best_len = 0usize;
+        for ent in &self.radix_cache {
+            if !ent.tainted
+                && ent.lora_scale_bits == scale_bits
+                && ent.head_digest == req_head
+                && cache_keys.len() > ent.keys.len()
+                && ent.keys.len() > best_len
+                && cache_keys.starts_with(&ent.keys)
+            {
+                best_len = ent.keys.len();
+            }
+        }
+        cache_keys.len().saturating_sub(best_len)
+    }
+
     /// Pin/save `slot_id`'s prefix `[0..offset)` into L1 Zero-Copy COW GDDR7 (gracefully demoting older L1 -> L2 RAM -> L3 NVMe!).
     pub fn save_prefix_for_slot(&mut self, slot_id: i32, cache_keys: &[u64], offset: usize, lora_scale: f32) {
         self.save_prefix_for_slot_ex(slot_id, cache_keys, offset, lora_scale, false);

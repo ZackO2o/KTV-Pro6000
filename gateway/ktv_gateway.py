@@ -307,6 +307,36 @@ def recall_tool_calls_openai(messages: list) -> None:
                 fn["arguments"], _ = RECALL_CACHE.recall_reordered(cid, fn["name"], fn["arguments"])
 
 
+def reorder_tool_results_openai(messages: list) -> None:
+    """
+    KTV v9.15 Official chat_template.jinja Step-2 Parity:
+    DeepSeek-V4.1 `<tool_result>...</tool_result>` blocks are positional (no tool_call_id inside tags).
+    Whenever an assistant emits >=2 parallel `tool_calls` and the client returns `role="tool"` results
+    out of order (e.g. async completion order), stably reorder the contiguous `role="tool"` slice
+    to match `assistant.tool_calls` order by `tool_call_id`!
+    """
+    n = len(messages)
+    i = 0
+    while i < n:
+        m = messages[i]
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 2:
+            id_order = {
+                str(tc.get("id", "")): idx
+                for idx, tc in enumerate(m["tool_calls"])
+                if isinstance(tc, dict) and tc.get("id")
+            }
+            j = i + 1
+            while j < n and messages[j].get("role") == "tool":
+                j += 1
+            if id_order and j - (i + 1) >= 2:
+                span = messages[i + 1 : j]
+                span.sort(key=lambda tm: id_order.get(str(tm.get("tool_call_id", "")), len(id_order)))
+                messages[i + 1 : j] = span
+            i = j
+        else:
+            i += 1
+
+
 def normalize_thinking_openai(payload: dict) -> None:
     changed = False
     eb = payload.get("extra_body")
@@ -912,9 +942,11 @@ class GatewayHandler(BaseHTTPRequestHandler):
         return conn
 
     def _read_body(self) -> bytes:
+        max_bytes = 64 * 1024 * 1024  # 64 MiB hard cap (supports 1M-char + multi-image payloads safely)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks = []
+            total = 0
             while True:
                 line = self.rfile.readline()
                 if not line:
@@ -922,17 +954,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 size_str = line.split(b";", 1)[0].strip()
                 if not size_str:
                     continue
-                size = int(size_str, 16)
-                if size == 0:
+                try:
+                    size = int(size_str, 16)
+                except ValueError:
+                    break
+                if size <= 0:
                     while True:
                         trailer = self.rfile.readline()
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                total += size
+                if total > max_bytes:
+                    raise ValueError("Payload exceeds 64 MiB limit")
                 chunks.append(self.rfile.read(size))
                 self.rfile.readline()
             return b"".join(chunks)
-        cl = int(self.headers.get("Content-Length", "0"))
+        try:
+            cl = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            cl = 0
+        if cl > max_bytes:
+            raise ValueError("Payload exceeds 64 MiB limit")
         return self.rfile.read(cl) if cl > 0 else b""
 
     def _send_json(self, code: int, obj: dict) -> None:
@@ -1079,14 +1122,18 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
-        if path == "/v1/chat/completions":
-            self._handle_openai_chat()
-        elif path == "/v1/messages":
-            self._handle_anthropic_messages()
-        elif path == "/v1/messages/count_tokens":
-            self._handle_anthropic_count_tokens()
-        else:
-            self._proxy_passthrough("POST")
+        try:
+            if path == "/v1/chat/completions":
+                self._handle_openai_chat()
+            elif path == "/v1/messages":
+                self._handle_anthropic_messages()
+            elif path == "/v1/messages/count_tokens":
+                self._handle_anthropic_count_tokens()
+            else:
+                self._proxy_passthrough("POST")
+        except ValueError as exc:
+            self._send_json(413, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+            _log_access(self.client_address[0], path, 413, 0, err="PayloadTooLarge")
 
     def _handle_openai_chat(self):
         t0 = time.perf_counter()
@@ -1109,6 +1156,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 return
             strip_system_billing_openai(payload["messages"])
             recall_tool_calls_openai(payload["messages"])
+            reorder_tool_results_openai(payload["messages"])
             if len(payload["messages"]) >= 3:
                 lg_tag = apply_cross_turn_loop_guard(payload["messages"], payload)
         tc_err = validate_tool_choice_openai(payload)
@@ -1335,6 +1383,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
         req_model = req.get("model") or self.server.default_model
         oai_req = anthropic_to_openai(req, self.server.default_model)
+        reorder_tool_results_openai(oai_req["messages"])
         if len(oai_req["messages"]) >= 3:
             apply_cross_turn_loop_guard(oai_req["messages"], oai_req)
         tc_err = validate_tool_choice_openai(oai_req)

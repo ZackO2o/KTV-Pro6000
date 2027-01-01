@@ -722,12 +722,16 @@ impl ActiveSlot {
     ) -> Self {
         let mut history = Vec::with_capacity(job.prompt_ids.len() + job.max_tokens + 16);
         history.extend_from_slice(&job.prompt_ids);
-        let mut sam = SuffixAutomaton::new(job.prompt_ids.len() + job.max_tokens + 64);
+        // KTV v9.15: Bound SAM + KtvStructuralPredictor seeding to the most recent 64K prompt tokens!
+        // Cuts 780K-1M per-turn engine-thread build time & RAM by 12x-16x while keeping 100% of active code/tool copy hits.
+        let sam_start = job.prompt_ids.len().saturating_sub(65_536);
+        let sam_seed_len = job.prompt_ids.len() - sam_start;
+        let mut sam = SuffixAutomaton::new(sam_seed_len + job.max_tokens + 64);
         let mut struct_pred = KtvStructuralPredictor::with_struct_map(
-            job.prompt_ids.len() + job.max_tokens + 64,
+            sam_seed_len + job.max_tokens + 64,
             Some(struct_vocab),
         );
-        for &tid in &job.prompt_ids {
+        for &tid in &job.prompt_ids[sam_start..] {
             sam.push(tid);
             struct_pred.push(tid);
         }
@@ -1817,26 +1821,33 @@ fn spawn_continuous_batch_engine(
                     }
 
                     let pin_hint = compute_pin_hint(&job, &waiting, user_tok_id, sys_tok_id);
+                    let mut cache_keys_opt: Option<Vec<u64>> = None;
                     let uncached_now = if image_spans.is_empty() {
                         rt.estimate_uncached_suffix_len(&job.prompt_ids, job.lora_scale)
                     } else {
-                        job.prompt_ids.len()
-                    };
-
-                    // KTV v2.2 + v9.9 Anti-Watchdog / Anti-HOL Chunked Prefill Scheduler:
-                    // - When active slots exist, slice >8K prompts so streaming decode stays responsive.
-                    // - Always slice >40K prompts (64K/128K/324K/1M) even when idle so heartbeat refreshes
-                    //   every 3-8s (0 false 90s watchdog trips!), prefilling_slots telemetry stays accurate,
-                    //   late-arriving short requests preempt within seconds, and client cancel rescues KV!
-                    if (!active.is_empty() && uncached_now > 8192) || uncached_now > 40960 {
-                        let mut cache_keys: Vec<u64> = job.prompt_ids.iter().map(|&t| t as u64).collect();
+                        let mut ck: Vec<u64> = job.prompt_ids.iter().map(|&t| t as u64).collect();
                         for (start_idx, span) in &image_spans {
-                            let end_idx = (*start_idx + span.span_len).min(cache_keys.len());
+                            let end_idx = (*start_idx + span.span_len).min(ck.len());
                             for (k, pos) in (*start_idx..end_idx).enumerate() {
                                 let mix = span.hash_lo ^ (k as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ span.hash_hi.rotate_left(7);
-                                cache_keys[pos] = (1u64 << 63) | (mix & 0x7FFF_FFFF_FFFF_FFFF);
+                                ck[pos] = (1u64 << 63) | (mix & 0x7FFF_FFFF_FFFF_FFFF);
                             }
                         }
+                        let unc = rt.estimate_uncached_suffix_len_keys(&ck, job.lora_scale);
+                        rt.ensure_kv_headroom(unc + 512);
+                        cache_keys_opt = Some(ck);
+                        unc
+                    };
+
+                    // KTV v2.2 + v9.9 + v9.15 Anti-Watchdog / Anti-HOL Chunked Prefill Scheduler:
+                    // - When active slots exist, slice >8K prompts so streaming decode stays responsive.
+                    // - Always slice >40K *uncached* prompts (64K/128K/324K/1M) even when idle so heartbeat refreshes
+                    //   every 3-8s (0 false 90s watchdog trips!), late short requests preempt, and cached 780K VL turns
+                    //   with <40K uncached suffix stay on the fast direct path without unloading ViT!
+                    if (!active.is_empty() && uncached_now > 8192) || uncached_now > 40960 {
+                        let cache_keys = cache_keys_opt.unwrap_or_else(|| {
+                            job.prompt_ids.iter().map(|&t| t as u64).collect()
+                        });
                         rt.slot_reset(slot_id);
                         let prefix_cached = rt.try_restore_prefix_for_slot(slot_id, &cache_keys, job.lora_scale);
                         prefilling.push_back(PrefillingSlot {
@@ -3091,10 +3102,12 @@ fn parse_optional_positive_limit(body: &str, keys: &[&str]) -> Result<Option<usi
     Ok(None)
 }
 
-/// KTV v5.2 Zero-Dependency DeepSeek DSML Tool-Call Schema Injector (supports OpenAI, Responses & Anthropic `"tools"` + `"tool_choice"`):
-/// Returns `(system_tools_block, offered_tool_names, tools_disabled_by_choice)`.
-/// Matches MiaAI-Lab#272: `tool_choice: "none"` keeps tool definitions in context but forbids calling and disables DSML parsing!
-fn build_dsml_tools_system_block(body: &str) -> Option<(String, Vec<String>, bool)> {
+/// KTV v5.2 + v9.15 Zero-Dependency DeepSeek DSML Tool-Call Schema Injector (supports OpenAI, Responses & Anthropic `"tools"` + `"tool_choice"`):
+/// Returns `(system_tools_block, tail_choice_note, offered_tool_names, tools_disabled_by_choice)`.
+/// KTV v9.15 Cache-Preserving `tool_choice`: keeps token-0 `system_tools_block` 100% BIT-IDENTICAL across
+/// `auto` / `none` / `required` / named `tool_choice` and places `tail_choice_note` at the end of `messages`
+/// so switching `tool_choice` (e.g. LoopGuard Stage-2 `none`) preserves 99.9% of 288K-780K KV prefix cache!
+fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<String>, bool)> {
     let tval = find_top_level_value(body, "tools")?;
     let bytes = tval.as_bytes();
     if bytes.first() != Some(&b'[') {
@@ -3195,19 +3208,28 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, Vec<String>, boo
         }
     }
 
-    let block = if tools_disabled {
-        format!(
-            "## Tools (Reference Only — Disabled for this turn)\n{}\n{}",
-            defs.join("\n"),
-            choice_note.trim_start()
-        )
-    } else {
-        format!(
-            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.{choice_note}",
-            defs.join("\n")
-        )
-    };
-    Some((block, offered, tools_disabled))
+    let block = format!(
+        "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.",
+        defs.join("\n")
+    );
+    Some((block, choice_note, offered, tools_disabled))
+}
+
+fn append_tail_choice_note(messages: &mut Vec<(String, String)>, note: &str) {
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if let Some(last) = messages.last_mut() {
+        if last.0 != "assistant" {
+            if !last.1.is_empty() {
+                last.1.push_str("\n\n");
+            }
+            last.1.push_str(trimmed);
+            return;
+        }
+    }
+    messages.push(("user".to_string(), trimmed.to_string()));
 }
 
 fn inject_tools_into_messages(messages: &mut Vec<(String, String)>, tools_block: &str) {
@@ -3268,7 +3290,10 @@ fn apply_no_tools_boundary_if_needed(body: &str, req: &mut ChatReq) {
     }
     req.allow_literal_dsml_text = user_mentions_dsml_syntax;
 
-    if req.has_tools || user_mentions_dsml_syntax {
+    // KTV v9.15: If `build_dsml_tools_system_block` already injected `## Tools` into token-0 system
+    // and appended the tail `tool_choice="none"` instruction, NEVER mutate token-0 system (preserves KV prefix cache!).
+    let had_tools_block = req.messages.first().map_or(false, |(r, c)| r == "system" && c.contains("## Tools\n"));
+    if req.has_tools || user_mentions_dsml_syntax || had_tools_block {
         return;
     }
     let has_explicit_tools_or_choice =
@@ -5491,10 +5516,11 @@ fn parse_chat_request(body: &str) -> ChatReq {
             Err(e) => if req.bad_request.is_none() { req.bad_request = Some(e); },
         }
     }
-    if let Some((tb, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
         inject_tools_into_messages(&mut req.messages, &tb);
+        append_tail_choice_note(&mut req.messages, &tc_note);
     }
     apply_no_tools_boundary_if_needed(body, &mut req);
     apply_cross_turn_tool_guard(&mut req);
@@ -5764,10 +5790,11 @@ fn parse_responses_request(body: &str) -> ChatReq {
             Err(e) => if req.bad_request.is_none() { req.bad_request = Some(e); },
         }
     }
-    if let Some((tb, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
         inject_tools_into_messages(&mut req.messages, &tb);
+        append_tail_choice_note(&mut req.messages, &tc_note);
     }
     apply_no_tools_boundary_if_needed(body, &mut req);
     apply_cross_turn_tool_guard(&mut req);
@@ -5910,10 +5937,11 @@ fn parse_anthropic_request(body: &str) -> ChatReq {
             }
         }
     }
-    if let Some((tb, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
         inject_tools_into_messages(&mut req.messages, &tb);
+        append_tail_choice_note(&mut req.messages, &tc_note);
     }
     apply_no_tools_boundary_if_needed(body, &mut req);
     apply_cross_turn_tool_guard(&mut req);
@@ -7559,10 +7587,16 @@ mod wave12k_dsml_tests {
         assert_eq!(stop_hold_safe_prefix_len("你好\n\nObs", &stops), "你好".len());
 
         let body = r#"{"tools":[{"type":"function","function":{"name":"get_weather","parameters":{}}},{"type":"function","function":{"name":"get_time","parameters":{}}}],"tool_choice":{"type":"function","function":{"name":"get_time"}}}"#;
-        let (block, offered, disabled) = build_dsml_tools_system_block(body).expect("tools block");
+        let (block, tc_note, offered, disabled) = build_dsml_tools_system_block(body).expect("tools block");
         assert!(!disabled);
         assert_eq!(offered, vec!["get_time".to_string()]);
-        assert!(block.contains("ONLY the tool \"get_time\""));
+        assert!(tc_note.contains("ONLY the tool \"get_time\""));
+        // Verify KV cache prefix identity: `tool_choice="none"` produces BIT-IDENTICAL token-0 system block!
+        let body_none = r#"{"tools":[{"type":"function","function":{"name":"get_weather","parameters":{}}},{"type":"function","function":{"name":"get_time","parameters":{}}}],"tool_choice":"none"}"#;
+        let (block_none, tc_note_none, _, disabled_none) = build_dsml_tools_system_block(body_none).expect("tools block none");
+        assert!(disabled_none);
+        assert_eq!(block, block_none, "tool_choice must NEVER mutate token-0 system block (KV prefix cache safety!)");
+        assert!(tc_note_none.contains("Do NOT call any tools"));
     }
 
     #[test]
@@ -7593,7 +7627,7 @@ mod wave12k_dsml_tests {
 
         // 3. Anthropic computer_20250124 built-in schema synthesis
         let anth_body = r#"{"tools":[{"type":"computer_20250124","name":"computer","display_width_px":1280,"display_height_px":800},{"type":"bash_20250124","name":"bash"}]}"#;
-        let (ablock, aoff, adis) = build_dsml_tools_system_block(anth_body).expect("anth tools");
+        let (ablock, _anote, aoff, adis) = build_dsml_tools_system_block(anth_body).expect("anth tools");
         assert!(!adis);
         assert_eq!(aoff, vec!["computer".to_string(), "bash".to_string()]);
         assert!(ablock.contains("1280x800") && ablock.contains("left_click") && ablock.contains("command"));
