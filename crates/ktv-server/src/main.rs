@@ -1096,12 +1096,12 @@ fn encode_vl_chat_messages(
     let mut spans: Vec<(usize, Arc<EncodedImageSpan>)> = Vec::new();
     ids.push(bos);
 
-    let push_content_with_imgs = |content: &str, ids: &mut Vec<u32>, spans: &mut Vec<(usize, Arc<EncodedImageSpan>)>| {
+    let push_content_with_imgs = |content: &str, allow_dsml: bool, ids: &mut Vec<u32>, spans: &mut Vec<(usize, Arc<EncodedImageSpan>)>| {
         let mut rest = content;
         while let Some(pos) = rest.find("\u{E000}KTV_IMG_") {
             let before = &rest[..pos];
             if !before.is_empty() {
-                ids.extend(tok.encode_literal(before));
+                if allow_dsml { ids.extend(tok.encode_with_dsml(before)); } else { ids.extend(tok.encode_literal(before)); }
             }
             let after_hdr = &rest[pos + "\u{E000}KTV_IMG_".len()..];
             if let Some(end_p) = after_hdr.find('\u{E001}') {
@@ -1118,7 +1118,7 @@ fn encode_vl_chat_messages(
             }
         }
         if !rest.is_empty() {
-            ids.extend(tok.encode_literal(rest));
+            if allow_dsml { ids.extend(tok.encode_with_dsml(rest)); } else { ids.extend(tok.encode_literal(rest)); }
         }
     };
 
@@ -1135,11 +1135,11 @@ fn encode_vl_chat_messages(
         match role.as_str() {
             "system" => {
                 if idx > 0 { ids.push(sys_tok); }
-                if !content.is_empty() { push_content_with_imgs(content, &mut ids, &mut spans); }
+                if !content.is_empty() { push_content_with_imgs(content, true, &mut ids, &mut spans); }
             }
             "user" => {
                 ids.push(user_tok);
-                if !content.is_empty() { push_content_with_imgs(content, &mut ids, &mut spans); }
+                if !content.is_empty() { push_content_with_imgs(content, false, &mut ids, &mut spans); }
             }
             "assistant" => {
                 if idx == 0 || (norm[idx - 1].0 != "user" && !(norm[idx - 1].0 == "system" && idx - 1 > 0)) {
@@ -1167,11 +1167,11 @@ fn encode_vl_chat_messages(
                     content.as_str()
                 };
                 prev_opened_think = false;
-                if !body.is_empty() { push_content_with_imgs(body, &mut ids, &mut spans); }
+                if !body.is_empty() { push_content_with_imgs(body, true, &mut ids, &mut spans); }
                 ids.push(eos);
             }
             _ => {
-                if !content.is_empty() { push_content_with_imgs(content, &mut ids, &mut spans); }
+                if !content.is_empty() { push_content_with_imgs(content, false, &mut ids, &mut spans); }
             }
         }
         let next_is_asst = !is_last && norm[idx + 1].0 == "assistant";
@@ -3638,22 +3638,117 @@ fn find_dsml_param_open_or_fused(s: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Wave 12K + KTV v9.10: Find structural `</｜DSML｜parameter>` skipping literal DSML examples quoted inside parameter values,
-/// while cleanly splitting DeepSeek-V4.1 malformed fused close+open tags `</｜DSML｜ parameter name="...">`!
-/// A structural close tag is immediately followed (modulo ASCII whitespace) by `<｜DSML｜parameter`, `</｜DSML｜invoke>`, or end-of-slice.
+#[cfg(target_os = "linux")]
+enum DsmlParamMatch<'a> {
+    /// Standard `<｜DSML｜ parameter ...>` or fused `</｜DSML｜ parameter ...>`
+    Standard { start: usize, kw_end: usize },
+    /// KTV v9.14 shorthand `<｜DSML｜ input="VALUE</｜DSML｜ parameter>` or `<｜DSML｜ input>VALUE</｜DSML｜ parameter>`
+    Shorthand { start: usize, pname: &'a str, val_start: usize, quote: Option<u8> },
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> DsmlParamMatch<'a> {
+    fn start(&self) -> usize {
+        match *self {
+            Self::Standard { start, .. } | Self::Shorthand { start, .. } => start,
+        }
+    }
+}
+
+/// KTV v9.14: Match DeepSeek-V4.1 shorthand parameter tags inside `<｜DSML｜ invoke>` at ultra-long context
+/// (e.g. live 784K prod capture: `<｜DSML｜ input="*** Begin Patch\n...*** End Patch</｜DSML｜ parameter>`
+/// or `<｜DSML｜ command>ls -la</｜DSML｜ parameter>`).
+#[cfg(target_os = "linux")]
+fn find_dsml_shorthand_param(s: &str) -> Option<(usize, &str, usize, Option<u8>)> {
+    let bytes = s.as_bytes();
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find('<') {
+        let pos = off + rel;
+        if bytes.get(pos + 1) != Some(&b'/') {
+            if let Some(m_len) = match_dsml_marker(&s[pos + 1..]) {
+                let id_start = pos + 1 + m_len;
+                let mut id_end = id_start;
+                if bytes.get(id_end).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+                    id_end += 1;
+                    while bytes.get(id_end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-') {
+                        id_end += 1;
+                    }
+                }
+                if id_end > id_start {
+                    let ident = &s[id_start..id_end];
+                    let is_reserved = ident.eq_ignore_ascii_case("calls")
+                        || ident.eq_ignore_ascii_case("function_calls")
+                        || ident.eq_ignore_ascii_case("invoke")
+                        || ident.eq_ignore_ascii_case("parameter");
+                    if !is_reserved {
+                        let mut j = id_end;
+                        while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                            j += 1;
+                        }
+                        if bytes.get(j) == Some(&b'=') {
+                            j += 1;
+                            while bytes.get(j).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                                j += 1;
+                            }
+                            if let Some(&q) = bytes.get(j).filter(|&&b| b == b'"' || b == b'\'') {
+                                return Some((pos, ident, j + 1, Some(q)));
+                            }
+                        } else if bytes.get(j) == Some(&b'>') {
+                            return Some((pos, ident, j + 1, None));
+                        }
+                    }
+                }
+            }
+        }
+        off = pos + 1;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_dsml_any_param(s: &str) -> Option<DsmlParamMatch<'_>> {
+    let std_m = find_dsml_param_open_or_fused(s).map(|(start, kw_end)| DsmlParamMatch::Standard { start, kw_end });
+    let sh_m = find_dsml_shorthand_param(s).map(|(start, pname, val_start, quote)| DsmlParamMatch::Shorthand {
+        start,
+        pname,
+        val_start,
+        quote,
+    });
+    match (std_m, sh_m) {
+        (Some(a), Some(b)) => Some(if a.start() <= b.start() { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Wave 12K + KTV v9.10 + v9.14: Find structural `</｜DSML｜parameter>` (or matching shorthand close `</｜DSML｜<pname>>`)
+/// skipping literal DSML examples quoted inside parameter values, while cleanly splitting fused close+open tags!
 #[cfg(target_os = "linux")]
 fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
+    find_structural_param_close_ex(pv_start, None)
+}
+
+#[cfg(target_os = "linux")]
+fn find_structural_param_close_ex(pv_start: &str, alt_close_name: Option<&str>) -> Option<(usize, usize)> {
+    let close_names_2: [&str; 2];
+    let close_names: &[&str] = if let Some(nm) = alt_close_name {
+        close_names_2 = ["parameter", nm];
+        &close_names_2
+    } else {
+        &["parameter"]
+    };
     let mut normal_match: Option<(usize, usize)> = None;
     let mut off = 0usize;
-    while let Some((rel_st, rel_end)) = find_dsml_close_tag(&pv_start[off..], &["parameter"]) {
+    while let Some((rel_st, rel_end)) = find_dsml_close_tag(&pv_start[off..], close_names) {
         let abs_st = off + rel_st;
         let abs_end = off + rel_end;
         let after = pv_start[abs_end..].trim_start();
-        let dup_param_close = find_dsml_close_tag(after, &["parameter"]).is_some_and(|(p, _)| p == 0)
+        let dup_param_close = find_dsml_close_tag(after, close_names).is_some_and(|(p, _)| p == 0)
             && find_dsml_open_tag(&pv_start[..abs_st], &["parameter"], false).is_none();
         let structural_next = after.is_empty()
             || dup_param_close
-            || find_dsml_param_open_or_fused(after).is_some_and(|(p, _)| p == 0)
+            || find_dsml_any_param(after).is_some_and(|m| m.start() == 0)
             || find_dsml_close_tag(after, &["invoke", "function_calls", "calls"]).is_some_and(|(p, _)| p == 0)
             || find_dsml_open_tag(after, &["invoke"], false).is_some_and(|(p, _)| p == 0);
         if structural_next {
@@ -3698,16 +3793,21 @@ fn find_scoped_dsml_invoke_close(after_open_gt: &str) -> Option<(usize, usize)> 
     let mut cur = 0usize;
     while cur <= after_open_gt.len() {
         let tail = &after_open_gt[cur..];
-        let next_p = find_dsml_param_open_or_fused(tail);
+        let next_p = find_dsml_any_param(tail);
         let next_icls = find_dsml_close_tag(tail, &["invoke"]);
         match (next_p, next_icls) {
-            (Some((pst, _)), Some((ist, iend))) if ist < pst => return Some((cur + ist, cur + iend)),
+            (Some(pm), Some((ist, iend))) if ist < pm.start() => return Some((cur + ist, cur + iend)),
             (None, Some((ist, iend))) => return Some((cur + ist, cur + iend)),
-            (Some((_, p_kw_end)), _) => {
+            (Some(DsmlParamMatch::Standard { kw_end: p_kw_end, .. }), _) => {
                 let gt = tail[p_kw_end..].find('>')?;
                 let pv_start = &tail[p_kw_end + gt + 1..];
                 let (_, after_pclose) = find_structural_param_close(pv_start)?;
                 cur += p_kw_end + gt + 1 + after_pclose;
+            }
+            (Some(DsmlParamMatch::Shorthand { pname, val_start, .. }), _) => {
+                let pv_start = &tail[val_start..];
+                let (_, after_pclose) = find_structural_param_close_ex(pv_start, Some(pname))?;
+                cur += val_start + after_pclose;
             }
             (None, None) => return None,
         }
@@ -3724,6 +3824,7 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
     enum Scope { OutsideInvoke, InInvoke, InParameter }
 
     let mut scope = Scope::OutsideInvoke;
+    let mut alt_param_close: Option<&str> = None;
     let mut cur = 0usize;
     while cur <= after_open.len() {
         let tail = &after_open[cur..];
@@ -3746,21 +3847,29 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
                 }
             }
             Scope::InInvoke => {
-                let next_p = find_dsml_param_open_or_fused(tail);
+                let next_p = find_dsml_any_param(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
                 let next_ccls = find_dsml_close_tag(tail, &["function_calls", "calls"]);
                 let next_iopen = find_dsml_open_tag(tail, &["invoke"], false);
                 let mut best_pos = usize::MAX;
                 let mut kind = 0u8; // 1=param, 2=invoke_close, 3=calls_close, 4=next_invoke_open
-                if let Some((p, _)) = next_p { if p < best_pos { best_pos = p; kind = 1; } }
+                if let Some(ref pm) = next_p { let p = pm.start(); if p < best_pos { best_pos = p; kind = 1; } }
                 if let Some((p, _)) = next_icls { if p < best_pos { best_pos = p; kind = 2; } }
                 if let Some((p, _)) = next_ccls { if p < best_pos { best_pos = p; kind = 3; } }
                 if let Some((p, _)) = next_iopen { if p < best_pos { kind = 4; } }
                 match kind {
                     1 => {
-                        let (_, p_kw_end) = next_p.unwrap();
-                        let gt = tail[p_kw_end..].find('>')?;
-                        cur += p_kw_end + gt + 1;
+                        match next_p.unwrap() {
+                            DsmlParamMatch::Standard { kw_end: p_kw_end, .. } => {
+                                let gt = tail[p_kw_end..].find('>')?;
+                                cur += p_kw_end + gt + 1;
+                                alt_param_close = None;
+                            }
+                            DsmlParamMatch::Shorthand { pname, val_start, .. } => {
+                                cur += val_start;
+                                alt_param_close = Some(pname);
+                            }
+                        }
                         scope = Scope::InParameter;
                     }
                     2 => {
@@ -3783,7 +3892,8 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
                 }
             }
             Scope::InParameter => {
-                let (_, pend) = find_structural_param_close(tail)?;
+                let (_, pend) = find_structural_param_close_ex(tail, alt_param_close)?;
+                alt_param_close = None;
                 cur += pend;
                 scope = Scope::InInvoke;
             }
@@ -4088,12 +4198,12 @@ fn extract_dsml_tool_calls_ex(
 
             loop {
                 let tail = &block[p_cur..];
-                let next_p = find_dsml_param_open_or_fused(tail);
+                let next_p = find_dsml_any_param(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
                 let next_iopen = find_dsml_open_tag(tail, &["invoke"], false);
                 let mut best_pos = usize::MAX;
                 let mut kind = 0u8; // 1=param, 2=invoke_close, 3=next_invoke_open
-                if let Some((p, _)) = next_p { if p < best_pos { best_pos = p; kind = 1; } }
+                if let Some(ref pm) = next_p { let p = pm.start(); if p < best_pos { best_pos = p; kind = 1; } }
                 if let Some((p, _)) = next_icls { if p < best_pos { best_pos = p; kind = 2; } }
                 if let Some((p, _)) = next_iopen { if p < best_pos { kind = 3; } }
                 match kind {
@@ -4111,33 +4221,54 @@ fn extract_dsml_tool_calls_ex(
                         break;
                     }
                     1 => {
-                        let (_, p_kw_end) = next_p.unwrap();
-                        let pa = &tail[p_kw_end..];
-                        let Some(pgt) = pa.find('>') else { invoke_valid = false; break };
-                        let pattrs = &pa[..pgt];
-                        let pname = extract_dsml_attr(pattrs, "name").unwrap_or("");
-                        let is_str = !extract_dsml_attr(pattrs, "string")
-                            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
-                        let pv_start = &pa[pgt + 1..];
-                        let Some((pen, after_pclose)) = find_structural_param_close(pv_start) else {
-                            invoke_valid = false;
-                            break;
-                        };
-                        let raw_pval = &pv_start[..pen];
-                        if !pname.is_empty() {
-                            if !is_str {
-                                let pval_t = raw_pval.trim();
-                                if is_valid_json_value(pval_t) {
-                                    kv_pairs.push(format!("\"{}\":{}", json_escape(pname), pval_t));
-                                } else {
+                        match next_p.unwrap() {
+                            DsmlParamMatch::Standard { kw_end: p_kw_end, .. } => {
+                                let pa = &tail[p_kw_end..];
+                                let Some(pgt) = pa.find('>') else { invoke_valid = false; break };
+                                let pattrs = &pa[..pgt];
+                                let pname = extract_dsml_attr(pattrs, "name").unwrap_or("");
+                                let is_str = !extract_dsml_attr(pattrs, "string")
+                                    .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+                                let pv_start = &pa[pgt + 1..];
+                                let Some((pen, after_pclose)) = find_structural_param_close(pv_start) else {
+                                    invoke_valid = false;
+                                    break;
+                                };
+                                let raw_pval = &pv_start[..pen];
+                                if !pname.is_empty() {
+                                    if !is_str {
+                                        let pval_t = raw_pval.trim();
+                                        if is_valid_json_value(pval_t) {
+                                            kv_pairs.push(format!("\"{}\":{}", json_escape(pname), pval_t));
+                                        } else {
+                                            kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                                        }
+                                    } else {
+                                        // Wave 13F: Preserve exact indentation & newlines for string="true" (edit_file / write_file)!
+                                        kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                                    }
+                                }
+                                p_cur += p_kw_end + pgt + 1 + after_pclose;
+                            }
+                            DsmlParamMatch::Shorthand { pname, val_start, quote, .. } => {
+                                let pv_start = &tail[val_start..];
+                                let Some((pen, after_pclose)) = find_structural_param_close_ex(pv_start, Some(pname)) else {
+                                    invoke_valid = false;
+                                    break;
+                                };
+                                let mut raw_pval = &pv_start[..pen];
+                                if let Some(q) = quote {
+                                    let qch = q as char;
+                                    if let Some(stripped) = raw_pval.strip_suffix(qch) {
+                                        raw_pval = stripped;
+                                    }
+                                }
+                                if !pname.is_empty() {
                                     kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
                                 }
-                            } else {
-                                // Wave 13F: Preserve exact indentation & newlines for string="true" (edit_file / write_file)!
-                                kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                                p_cur += val_start + after_pclose;
                             }
                         }
-                        p_cur += p_kw_end + pgt + 1 + after_pclose;
                     }
                     _ => {
                         // KTV v9.12 + v9.13: If outer `</｜DSML｜ calls>` was explicitly closed and no more params/invokes
@@ -7777,5 +7908,61 @@ mod wave12k_dsml_tests {
         let (_, ncalls) = extract_dsml_tool_calls_checked(noisy, &offered);
         assert_eq!(ncalls.len(), 1);
         assert_eq!(ncalls[0], ("pwsh".to_string(), r#"{"command":"echo ok"}"#.to_string()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_dsml_shorthand_param_apply_patch_live_784k() {
+        let offered = vec!["apply_patch".to_string(), "pwsh".to_string()];
+        // Exact 784K live production capture: `<｜DSML｜ input="*** Begin Patch\n...*** End Patch</｜DSML｜ parameter>\n</｜DSML｜ calls>`
+        let live_784k = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"apply_patch\">\n",
+            "<｜DSML｜ input=\"*** Begin Patch\n",
+            "*** Update File: C:\\Working\\lvyou\\miniprogram\\pages\\profile\\other\\index.wxss\n",
+            "@@\n",
+            "-  height: 300rpx;\n",
+            "+  height: 360rpx;\n",
+            "*** End Patch</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (clean, calls) = extract_dsml_tool_calls_checked(live_784k, &offered);
+        assert!(clean.is_empty(), "must not leak patch to text: {clean:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "apply_patch");
+        assert!(calls[0].1.contains("*** Begin Patch") && calls[0].1.contains("*** End Patch"));
+        assert!(calls[0].1.contains("height: 360rpx;"));
+
+        // Streaming 5-char chunks must emit structured tool_call with ZERO text leak!
+        let mut p = KtvStreamDeltaParser::new(false, true, false, offered.clone());
+        let mut tcs = Vec::new();
+        let mut text = String::new();
+        let chars: Vec<char> = live_784k.chars().collect();
+        for ch in chars.chunks(5) {
+            let piece: String = ch.iter().collect();
+            for d in p.push(&piece) {
+                match d {
+                    StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                    StreamDelta::Content(c) => text.push_str(&c),
+                    StreamDelta::Reasoning(_) => {}
+                }
+            }
+        }
+        for d in p.finish_with_length(false) {
+            match d {
+                StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                StreamDelta::Content(c) => text.push_str(&c),
+                StreamDelta::Reasoning(_) => {}
+            }
+        }
+        assert!(text.trim().is_empty(), "must not leak patch text in stream: {text:?}");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].0, "apply_patch");
+
+        // Also shorthand `<｜DSML｜ command>ls -la</｜DSML｜ command>`
+        let sh_tag = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"pwsh\">\n<｜DSML｜ command>ls -la</｜DSML｜ command>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let (_, scalls) = extract_dsml_tool_calls_checked(sh_tag, &offered);
+        assert_eq!(scalls.len(), 1);
+        assert_eq!(scalls[0], ("pwsh".to_string(), r#"{"command":"ls -la"}"#.to_string()));
     }
 }

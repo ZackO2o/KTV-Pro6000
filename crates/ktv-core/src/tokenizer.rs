@@ -251,6 +251,33 @@ impl KtvTokenizer {
         out
     }
 
+    /// KTV v9.14: Encode trusted system/assistant text preserving official DeepSeek-V4.1 added token `｜DSML｜` (id=128825).
+    /// Official `PreTrainedTokenizerFast` matches `｜DSML｜` (`added_tokens`, special=False) before BPE pre-tokenization;
+    /// keeping this strictly scoped to `｜DSML｜` on system/assistant turns guarantees exact RL-trained tool-call
+    /// attention across 176K-1M multi-turn histories while preventing any user control-token injection!
+    pub fn encode_with_dsml(&self, text: &str) -> Vec<u32> {
+        const DSML_TOK: &str = "｜DSML｜";
+        let Some(&dsml_id) = self.token_to_id.get(DSML_TOK) else {
+            return self.encode_literal(text);
+        };
+        if !text.contains(DSML_TOK) {
+            return self.encode_literal(text);
+        }
+        let mut out = Vec::with_capacity(text.len() / 4 + 8);
+        let mut rest = text;
+        while let Some(pos) = rest.find(DSML_TOK) {
+            if pos > 0 {
+                out.extend(self.encode_literal(&rest[..pos]));
+            }
+            out.push(dsml_id);
+            rest = &rest[pos + DSML_TOK.len()..];
+        }
+        if !rest.is_empty() {
+            out.extend(self.encode_literal(rest));
+        }
+        out
+    }
+
     /// Decode token IDs into raw UTF-8 bytes (preserving partial multi-byte sequences for streaming).
     pub fn decode_bytes(&self, ids: &[u32], out: &mut Vec<u8>) {
         for &id in ids {
@@ -376,7 +403,7 @@ impl KtvTokenizer {
                         ids.push(sys_tok);
                     }
                     if !content.is_empty() {
-                        ids.extend(self.encode_literal(content));
+                        ids.extend(self.encode_with_dsml(content));
                     }
                 }
                 "user" => {
@@ -418,7 +445,7 @@ impl KtvTokenizer {
                     };
                     prev_opened_think = false;
                     if !body.is_empty() {
-                        ids.extend(self.encode_literal(body));
+                        ids.extend(self.encode_with_dsml(body));
                     }
                     ids.push(eos);
                 }
@@ -931,5 +958,30 @@ mod tests {
         assert_eq!(dec.push_bytes(&b[2..5]), "🚀");
         assert_eq!(dec.push_bytes(&b[5..]), "中文");
         assert_eq!(dec.finish(), "");
+    }
+
+    #[test]
+    fn dsml_added_token_128825_used_in_system_and_assistant_only() {
+        let (byte_to_char, char_to_byte) = KtvTokenizer::build_byte_unicode();
+        let mut token_to_id = HashMap::new();
+        for b in 0u8..=255 {
+            token_to_id.insert(byte_to_char[b as usize].to_string(), b as u32);
+        }
+        token_to_id.insert("｜DSML｜".to_string(), 128825);
+        let mut added_token_ids = HashSet::new();
+        added_token_ids.insert(128825);
+        let tok = KtvTokenizer {
+            token_to_id,
+            id_to_token: Vec::new(),
+            merges: HashMap::new(),
+            special_tokens: HashMap::new(),
+            added_token_ids,
+            byte_to_char,
+            char_to_byte,
+        };
+        let ids_dsml = tok.encode_with_dsml("<｜DSML｜ calls>");
+        assert!(ids_dsml.contains(&128825), "encode_with_dsml must emit official 128825 token");
+        let ids_lit = tok.encode_literal("<｜DSML｜ calls>");
+        assert!(!ids_lit.contains(&128825), "encode_literal must stay literal for untrusted user text");
     }
 }
