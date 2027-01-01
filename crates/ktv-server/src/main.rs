@@ -3651,7 +3651,8 @@ fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
         let after = pv_start[abs_end..].trim_start();
         let structural_next = after.is_empty()
             || find_dsml_param_open_or_fused(after).is_some_and(|(p, _)| p == 0)
-            || find_dsml_close_tag(after, &["invoke"]).is_some_and(|(p, _)| p == 0);
+            || find_dsml_close_tag(after, &["invoke", "function_calls", "calls"]).is_some_and(|(p, _)| p == 0)
+            || find_dsml_open_tag(after, &["invoke"], false).is_some_and(|(p, _)| p == 0);
         if structural_next {
             normal_match = Some((abs_st, abs_end));
             break;
@@ -3661,16 +3662,27 @@ fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
     if let Some((f_st, f_kw_end)) = find_fused_dsml_param_tag(pv_start) {
         if normal_match.map_or(true, |(n_st, _)| f_st < n_st) {
             if let Some(gt) = pv_start[f_kw_end..].find('>') {
-                if find_dsml_close_tag(&pv_start[f_kw_end + gt + 1..], &["parameter", "invoke"]).is_some() {
+                if find_dsml_close_tag(&pv_start[f_kw_end + gt + 1..], &["parameter", "invoke", "function_calls", "calls"]).is_some() {
                     return Some((f_st, f_st));
                 }
             }
         }
     }
     if normal_match.is_none() {
-        // KTV v9.11: If model omitted `</｜DSML｜ parameter>` right before `</｜DSML｜ invoke>`, close cleanly at invoke end!
-        if let Some((inv_st, _)) = find_dsml_close_tag(pv_start, &["invoke"]) {
-            return Some((inv_st, inv_st));
+        // KTV v9.11: If model omitted `</｜DSML｜ parameter>` right before a structural `</｜DSML｜ invoke>`,
+        // close cleanly at invoke end ONLY when followed by whitespace + `</calls>` / `<invoke` / end!
+        let mut ioff = 0usize;
+        while let Some((rel_st, rel_end)) = find_dsml_close_tag(&pv_start[ioff..], &["invoke"]) {
+            let abs_st = ioff + rel_st;
+            let abs_end = ioff + rel_end;
+            let after = pv_start[abs_end..].trim_start();
+            if after.is_empty()
+                || find_dsml_close_tag(after, &["function_calls", "calls"]).is_some_and(|(p, _)| p == 0)
+                || find_dsml_open_tag(after, &["invoke"], false).is_some_and(|(p, _)| p == 0)
+            {
+                return Some((abs_st, abs_st));
+            }
+            ioff = abs_end;
         }
     }
     normal_match
@@ -3733,21 +3745,38 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
             Scope::InInvoke => {
                 let next_p = find_dsml_param_open_or_fused(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
-                match (next_p, next_icls) {
-                    (Some((pst, _)), Some((ist, iend))) if ist < pst => {
-                        cur += iend;
-                        scope = Scope::OutsideInvoke;
-                    }
-                    (None, Some((_, iend))) => {
-                        cur += iend;
-                        scope = Scope::OutsideInvoke;
-                    }
-                    (Some((_, p_kw_end)), _) => {
+                let next_ccls = find_dsml_close_tag(tail, &["function_calls", "calls"]);
+                let next_iopen = find_dsml_open_tag(tail, &["invoke"], false);
+                let mut best_pos = usize::MAX;
+                let mut kind = 0u8; // 1=param, 2=invoke_close, 3=calls_close, 4=next_invoke_open
+                if let Some((p, _)) = next_p { if p < best_pos { best_pos = p; kind = 1; } }
+                if let Some((p, _)) = next_icls { if p < best_pos { best_pos = p; kind = 2; } }
+                if let Some((p, _)) = next_ccls { if p < best_pos { best_pos = p; kind = 3; } }
+                if let Some((p, _)) = next_iopen { if p < best_pos { kind = 4; } }
+                match kind {
+                    1 => {
+                        let (_, p_kw_end) = next_p.unwrap();
                         let gt = tail[p_kw_end..].find('>')?;
                         cur += p_kw_end + gt + 1;
                         scope = Scope::InParameter;
                     }
-                    (None, None) => return None,
+                    2 => {
+                        let (_, iend) = next_icls.unwrap();
+                        cur += iend;
+                        scope = Scope::OutsideInvoke;
+                    }
+                    3 => {
+                        // KTV v9.12: Model omitted `</｜DSML｜ invoke>` right before `</｜DSML｜ calls>` -> close cleanly!
+                        let (cst, cend) = next_ccls.unwrap();
+                        return Some((cur + cst, cur + cend));
+                    }
+                    4 => {
+                        // KTV v9.12: Model omitted `</｜DSML｜ invoke>` right before next `<｜DSML｜ invoke>`!
+                        let (ist, _) = next_iopen.unwrap();
+                        cur += ist;
+                        scope = Scope::OutsideInvoke;
+                    }
+                    _ => return None,
                 }
             }
             Scope::InParameter => {
@@ -4008,12 +4037,12 @@ fn extract_dsml_tool_calls_ex(
     while let Some((st, after_open)) = find_dsml_open_tag(rest, &["function_calls", "calls"], true) {
         let prefix_txt = &rest[..st];
         let after = &rest[after_open..];
-        let (block, next_rest, raw_span) = if let Some((en, after_close)) = find_scoped_dsml_calls_close(after) {
-            (&after[..en], &after[after_close..], &rest[st..after_open + after_close])
+        let (block, next_rest, raw_span, outer_calls_closed) = if let Some((en, after_close)) = find_scoped_dsml_calls_close(after) {
+            (&after[..en], &after[after_close..], &rest[st..after_open + after_close], true)
         } else if allow_unclosed_outer_calls {
             // KTV v9.11: At clean EOS (`!hit_length`), if ONLY the outer `</｜DSML｜ calls>` was omitted,
             // still parse strictly closed `<｜DSML｜ invoke>...</｜DSML｜ invoke>` calls (never salvaging unclosed invokes!).
-            (after, "", &rest[st..])
+            (after, "", &rest[st..], false)
         } else {
             // Unclosed / truncated DSML block (e.g., cut by max_tokens): NEVER salvage partial tool calls!
             clean.push_str(prefix_txt);
@@ -4048,18 +4077,28 @@ fn extract_dsml_tool_calls_ex(
                 let tail = &block[p_cur..];
                 let next_p = find_dsml_param_open_or_fused(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
-                match (next_p, next_icls) {
-                    (Some((pst, _)), Some((ist, iend))) if ist < pst => {
+                let next_iopen = find_dsml_open_tag(tail, &["invoke"], false);
+                let mut best_pos = usize::MAX;
+                let mut kind = 0u8; // 1=param, 2=invoke_close, 3=next_invoke_open
+                if let Some((p, _)) = next_p { if p < best_pos { best_pos = p; kind = 1; } }
+                if let Some((p, _)) = next_icls { if p < best_pos { best_pos = p; kind = 2; } }
+                if let Some((p, _)) = next_iopen { if p < best_pos { kind = 3; } }
+                match kind {
+                    2 => {
+                        let (_, iend) = next_icls.unwrap();
                         p_cur += iend;
                         invoke_closed = true;
                         break;
                     }
-                    (None, Some((_, iend))) => {
-                        p_cur += iend;
+                    3 => {
+                        // KTV v9.12: Omitted `</｜DSML｜ invoke>` right before next `<｜DSML｜ invoke>` -> close cleanly!
+                        let (ist, _) = next_iopen.unwrap();
+                        p_cur += ist;
                         invoke_closed = true;
                         break;
                     }
-                    (Some((_, p_kw_end)), _) => {
+                    1 => {
+                        let (_, p_kw_end) = next_p.unwrap();
                         let pa = &tail[p_kw_end..];
                         let Some(pgt) = pa.find('>') else { invoke_valid = false; break };
                         let pattrs = &pa[..pgt];
@@ -4087,8 +4126,15 @@ fn extract_dsml_tool_calls_ex(
                         }
                         p_cur += p_kw_end + pgt + 1 + after_pclose;
                     }
-                    (None, None) => {
-                        invoke_valid = false;
+                    _ => {
+                        // KTV v9.12: If outer `</｜DSML｜ calls>` was explicitly closed and only whitespace remains
+                        // (live 780K prod bug: `</｜DSML｜ parameter>\n</｜DSML｜ calls>`), close invoke cleanly!
+                        if outer_calls_closed && tail.trim().is_empty() {
+                            p_cur = block.len();
+                            invoke_closed = true;
+                        } else {
+                            invoke_valid = false;
+                        }
                         break;
                     }
                 }
@@ -7635,5 +7681,61 @@ mod wave12k_dsml_tests {
         assert_eq!(ns_calls.len(), 1);
         assert_eq!(ns_calls[0].0, "exec");
         assert_eq!(ns_calls[0].1, r#"{"command":"id"}"#);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_dsml_omitted_invoke_close_before_calls_close() {
+        let offered = vec!["pwsh".to_string(), "read_file".to_string()];
+        // 1. Exact 780K live production failure: `</｜DSML｜ parameter>\n</｜DSML｜ calls>` (omitted `</｜DSML｜ invoke>`)
+        let live_780k = concat!(
+            "我先查一下采集器状态。\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"pwsh\">\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Check logs</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">Get-ChildItem | % { $_ -join \"`n\"; '---' } | Select-Object -First 110</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (clean, calls) = extract_dsml_tool_calls_checked(live_780k, &offered);
+        assert_eq!(clean, "我先查一下采集器状态。");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "pwsh");
+        assert!(calls[0].1.contains("\"description\":\"Check logs\""));
+        assert!(calls[0].1.contains("Select-Object -First 110"));
+
+        // 2. Streaming parser chunk-by-chunk (7 chars per chunk) must emit tool_call with zero drops!
+        let mut p = KtvStreamDeltaParser::new(false, true, false, offered.clone());
+        let mut emitted_tcs = Vec::new();
+        let chars: Vec<char> = live_780k.chars().collect();
+        for ch in chars.chunks(7) {
+            let piece: String = ch.iter().collect();
+            for d in p.push(&piece) {
+                if let StreamDelta::ToolCall { name, arguments, .. } = d {
+                    emitted_tcs.push((name, arguments));
+                }
+            }
+        }
+        for d in p.finish_with_length(false) {
+            if let StreamDelta::ToolCall { name, arguments, .. } = d {
+                emitted_tcs.push((name, arguments));
+            }
+        }
+        assert!(!p.truncated_tool_block, "should close cleanly without truncation");
+        assert_eq!(emitted_tcs.len(), 1);
+        assert_eq!(emitted_tcs[0].0, "pwsh");
+
+        // 3. Parallel 2-invoke where BOTH omit `</｜DSML｜ invoke>`
+        let par = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"read_file\">\n",
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">a.py</｜DSML｜ parameter>\n",
+            "<｜DSML｜ invoke name=\"pwsh\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (_, pcalls) = extract_dsml_tool_calls_checked(par, &offered);
+        assert_eq!(pcalls.len(), 2);
+        assert_eq!(pcalls[0], ("read_file".to_string(), r#"{"path":"a.py"}"#.to_string()));
+        assert_eq!(pcalls[1], ("pwsh".to_string(), r#"{"command":"ls"}"#.to_string()));
     }
 }
