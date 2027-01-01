@@ -559,6 +559,7 @@ struct ActiveSlot {
     struct_pred: KtvStructuralPredictor,
     utf8_dec: Utf8StreamDecoder,
     emitted_text: String,
+    answer_text_start: usize,
     stop_hold: String,
     think_limit: usize,
     in_thinking: bool,
@@ -752,6 +753,7 @@ impl ActiveSlot {
             struct_pred,
             utf8_dec: Utf8StreamDecoder::new(),
             emitted_text: String::new(),
+            answer_text_start: 0,
             stop_hold: String::new(),
             think_limit,
             in_thinking,
@@ -807,6 +809,7 @@ impl ActiveSlot {
             if *tok == think_close_id {
                 self.in_thinking = false;
                 self.just_closed_think = true;
+                self.answer_text_start = self.emitted_text.len();
             } else {
                 self.think_toks += 1;
                 self.recent_think_toks.push(*tok);
@@ -897,6 +900,7 @@ impl ActiveSlot {
                     self.think_toks = self.think_toks.saturating_sub(1);
                     self.in_thinking = false;
                     self.just_closed_think = true;
+                    self.answer_text_start = self.emitted_text.len();
                     self.thinking_forced_close = true;
                     self.thinking_close_reason = if loop_hit { 2 } else { 1 };
                     self.forced_close_cooldown = 2;
@@ -912,7 +916,9 @@ impl ActiveSlot {
                     self.just_closed_think = false;
                 }
             }
-            if !suppress_emit && self.answer_runaway.observe(*tok, (self.emitted_text.matches("```").count() & 1) == 1, self.job.max_tokens) {
+            let vis_tail = &self.emitted_text[self.answer_text_start.min(self.emitted_text.len())..];
+            let in_structured = self.grammar.is_some() || (vis_tail.matches("```").count() & 1) == 1;
+            if !suppress_emit && self.answer_runaway.observe(*tok, in_structured, self.job.max_tokens) {
                 self.loop_break = true;
                 self.stopped_by_stop_seq = true;
                 return true;
@@ -1762,8 +1768,13 @@ fn spawn_continuous_batch_engine(
                             j.prompt_ids.len().max(512)
                         }
                     });
-                    rt.ensure_kv_headroom(est_uncached + 512);
-                    if !active.is_empty() && rt.kv_pool_free_tokens() < est_uncached + 256 {
+                    let prefill_reserved: usize = prefilling.iter()
+                        .map(|ps| ps.job.prompt_ids.len().saturating_sub(ps.offset))
+                        .sum();
+                    rt.ensure_kv_headroom(est_uncached + prefill_reserved + 512);
+                    if (!active.is_empty() || !prefilling.is_empty())
+                        && rt.kv_pool_free_tokens().saturating_sub(prefill_reserved) < est_uncached + 512
+                    {
                         break;
                     }
                     let Some(slot_id) = rt.slot_alloc() else { break };
@@ -3584,24 +3595,75 @@ fn find_dsml_close_tag(s: &str, names: &[&str]) -> Option<(usize, usize)> {
     None
 }
 
-/// Wave 12K: Find structural `</｜DSML｜parameter>` skipping literal DSML examples quoted inside parameter values.
+/// KTV v9.10: Match DeepSeek-V4.1 malformed fused close+open parameter tags
+/// `</｜DSML｜ parameter name="path" string="true">` (closing slash + attributes — impossible in valid DSML!).
+/// Returns `(tag_start, after_parameter_kw)` matching `find_dsml_open_tag` contract.
+#[cfg(target_os = "linux")]
+fn find_fused_dsml_param_tag(s: &str) -> Option<(usize, usize)> {
+    let mut off = 0usize;
+    while let Some(rel) = s[off..].find("</") {
+        let pos = off + rel;
+        if let Some(m_len) = match_dsml_marker(&s[pos + 2..]) {
+            let i = pos + 2 + m_len;
+            if let Some(after_nm) = s[i..].strip_prefix("parameter") {
+                if after_nm.as_bytes().first().is_some_and(|b| b.is_ascii_whitespace()) {
+                    if let Some(gt) = after_nm.find('>') {
+                        let attrs = &after_nm[..gt];
+                        if extract_dsml_attr(attrs, "name").is_some() {
+                            return Some((pos, i + "parameter".len()));
+                        }
+                    }
+                }
+            }
+        }
+        off = pos + 2;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_dsml_param_open_or_fused(s: &str) -> Option<(usize, usize)> {
+    match (
+        find_dsml_open_tag(s, &["parameter"], false),
+        find_fused_dsml_param_tag(s),
+    ) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+/// Wave 12K + KTV v9.10: Find structural `</｜DSML｜parameter>` skipping literal DSML examples quoted inside parameter values,
+/// while cleanly splitting DeepSeek-V4.1 malformed fused close+open tags `</｜DSML｜ parameter name="...">`!
 /// A structural close tag is immediately followed (modulo ASCII whitespace) by `<｜DSML｜parameter`, `</｜DSML｜invoke>`, or end-of-slice.
 #[cfg(target_os = "linux")]
 fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
+    let mut normal_match: Option<(usize, usize)> = None;
     let mut off = 0usize;
     while let Some((rel_st, rel_end)) = find_dsml_close_tag(&pv_start[off..], &["parameter"]) {
         let abs_st = off + rel_st;
         let abs_end = off + rel_end;
         let after = pv_start[abs_end..].trim_start();
         let structural_next = after.is_empty()
-            || find_dsml_open_tag(after, &["parameter"], false).is_some_and(|(p, _)| p == 0)
+            || find_dsml_param_open_or_fused(after).is_some_and(|(p, _)| p == 0)
             || find_dsml_close_tag(after, &["invoke"]).is_some_and(|(p, _)| p == 0);
         if structural_next {
-            return Some((abs_st, abs_end));
+            normal_match = Some((abs_st, abs_end));
+            break;
         }
         off = abs_end;
     }
-    None
+    if let Some((f_st, f_kw_end)) = find_fused_dsml_param_tag(pv_start) {
+        if normal_match.map_or(true, |(n_st, _)| f_st < n_st) {
+            if let Some(gt) = pv_start[f_kw_end..].find('>') {
+                if find_dsml_close_tag(&pv_start[f_kw_end + gt + 1..], &["parameter"]).is_some() {
+                    return Some((f_st, f_st));
+                }
+            }
+        }
+    }
+    normal_match
 }
 
 /// Wave 13G: Scope-aware structural close matcher for a standalone `<｜DSML｜ invoke ...>...</｜DSML｜ invoke>`.
@@ -3611,7 +3673,7 @@ fn find_scoped_dsml_invoke_close(after_open_gt: &str) -> Option<(usize, usize)> 
     let mut cur = 0usize;
     while cur <= after_open_gt.len() {
         let tail = &after_open_gt[cur..];
-        let next_p = find_dsml_open_tag(tail, &["parameter"], false);
+        let next_p = find_dsml_param_open_or_fused(tail);
         let next_icls = find_dsml_close_tag(tail, &["invoke"]);
         match (next_p, next_icls) {
             (Some((pst, _)), Some((ist, iend))) if ist < pst => return Some((cur + ist, cur + iend)),
@@ -3656,7 +3718,7 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
                 }
             }
             Scope::InInvoke => {
-                let next_p = find_dsml_open_tag(tail, &["parameter"], false);
+                let next_p = find_dsml_param_open_or_fused(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
                 match (next_p, next_icls) {
                     (Some((pst, _)), Some((ist, iend))) if ist < pst => {
@@ -3935,7 +3997,7 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
 
             loop {
                 let tail = &block[p_cur..];
-                let next_p = find_dsml_open_tag(tail, &["parameter"], false);
+                let next_p = find_dsml_param_open_or_fused(tail);
                 let next_icls = find_dsml_close_tag(tail, &["invoke"]);
                 match (next_p, next_icls) {
                     (Some((pst, _)), Some((ist, iend))) if ist < pst => {
@@ -4045,7 +4107,7 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
                     let mut p_cur = 0usize;
                     let mut kv_pairs = Vec::new();
                     let mut invoke_valid = true;
-                    while let Some((_, p_kw_end)) = find_dsml_open_tag(&inv_body[p_cur..], &["parameter"], false) {
+                    while let Some((_, p_kw_end)) = find_dsml_param_open_or_fused(&inv_body[p_cur..]) {
                         let pa = &inv_body[p_cur + p_kw_end..];
                         let Some(pgt) = pa.find('>') else { invoke_valid = false; break };
                         let pattrs = &pa[..pgt];
@@ -7420,5 +7482,36 @@ mod wave12k_dsml_tests {
         assert_eq!(detect_primitive_loop_reps(&[7, 7, 7]), (1, 3));
         assert_eq!(detect_primitive_loop_reps(&[1, 2, 1, 2, 1, 2]), (2, 3));
         assert_eq!(detect_primitive_loop_reps(&[1, 2, 3, 4, 5, 6]), (0, 0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_dsml_fused_param_tag_recovery() {
+        let offered = vec!["grep_search".to_string(), "write_file".to_string()];
+        // 1. Live-reproduced DeepSeek-V4.1 fused close+open parameter tag (`</｜DSML｜ parameter name="path"...>`)
+        let fused = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"grep_search\">\n",
+            "<｜DSML｜ parameter name=\"pattern\" string=\"true\">TOKEN_TTL</｜DSML｜ parameter name=\"path\" string=\"true\">.</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (clean, calls) = extract_dsml_tool_calls_checked(fused, &offered);
+        assert!(clean.is_empty(), "clean text should be empty, got {clean:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "grep_search");
+        assert_eq!(calls[0].1, r#"{"pattern":"TOKEN_TTL","path":"."}"#);
+        // 2. Normal quoted DSML inside string parameter still stays intact
+        let quoted = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"write_file\">\n",
+            "<｜DSML｜ parameter name=\"path\" string=\"true\">doc.md</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"content\" string=\"true\">Example: <｜DSML｜ parameter name=\"x\">1</｜DSML｜ parameter></｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (_, qcalls) = extract_dsml_tool_calls_checked(quoted, &offered);
+        assert_eq!(qcalls.len(), 1);
+        assert!(qcalls[0].1.contains(r#"Example: <｜DSML｜ parameter name=\"x\">1</｜DSML｜ parameter>"#));
     }
 }

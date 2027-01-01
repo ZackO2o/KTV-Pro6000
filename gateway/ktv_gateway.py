@@ -1331,6 +1331,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 line = resp.readline()
                 if not line:
                     break
+                if line.startswith(b":"):
+                    self._write_anthropic_event("ping", {"type": "ping"})
+                    continue
                 if not line.startswith(b"data:"):
                     continue
                 ds = line[5:].strip()
@@ -1355,23 +1358,24 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if ttft_ms is None:
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
                     r_tok = sanitize_dsml(r_tok)
-                    if cur_kind != "thinking":
-                        close_current_block()
-                        cur_kind = "thinking"
-                        cur_idx = next_block_idx
-                        next_block_idx += 1
-                        thinking_buf = []
-                        self._write_anthropic_event("content_block_start", {
-                            "type": "content_block_start",
+                    if r_tok:
+                        if cur_kind != "thinking":
+                            close_current_block()
+                            cur_kind = "thinking"
+                            cur_idx = next_block_idx
+                            next_block_idx += 1
+                            thinking_buf = []
+                            self._write_anthropic_event("content_block_start", {
+                                "type": "content_block_start",
+                                "index": cur_idx,
+                                "content_block": {"type": "thinking", "thinking": ""},
+                            })
+                        thinking_buf.append(r_tok)
+                        self._write_anthropic_event("content_block_delta", {
+                            "type": "content_block_delta",
                             "index": cur_idx,
-                            "content_block": {"type": "thinking", "thinking": ""},
+                            "delta": {"type": "thinking_delta", "thinking": r_tok},
                         })
-                    thinking_buf.append(r_tok)
-                    self._write_anthropic_event("content_block_delta", {
-                        "type": "content_block_delta",
-                        "index": cur_idx,
-                        "delta": {"type": "thinking_delta", "thinking": r_tok},
-                    })
 
                 c_tok = delta.get("content")
                 if c_tok:
