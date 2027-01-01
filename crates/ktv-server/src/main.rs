@@ -921,7 +921,10 @@ impl ActiveSlot {
                 }
             }
             let vis_tail = &self.emitted_text[self.answer_text_start.min(self.emitted_text.len())..];
-            let in_structured = self.grammar.is_some() || (vis_tail.matches("```").count() & 1) == 1;
+            let in_dsml_tool = vis_tail.rfind("<｜DSML｜").map_or(false, |op| {
+                !vis_tail[op..].contains("</｜DSML｜ calls>") && !vis_tail[op..].contains("</｜DSML｜function_calls>")
+            });
+            let in_structured = self.grammar.is_some() || in_dsml_tool || (vis_tail.matches("```").count() & 1) == 1;
             if !suppress_emit && self.answer_runaway.observe(*tok, in_structured, self.job.max_tokens) {
                 self.loop_break = true;
                 self.stopped_by_stop_seq = true;
@@ -6167,6 +6170,23 @@ fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String),
     Ok((method, path, body))
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+}
+
+struct BigBodyTrimGuard(bool);
+impl Drop for BigBodyTrimGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.0 {
+            unsafe {
+                malloc_trim(0);
+            }
+        }
+    }
+}
+
 fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     configure_client_socket(&stream);
     let (method, path, body) = match read_http_request(&mut stream) {
@@ -6176,6 +6196,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             return;
         }
     };
+    let _trim_guard = BigBodyTrimGuard(body.len() >= 2 * 1024 * 1024);
 
     match (method.as_str(), path.as_str()) {
         ("OPTIONS", _) => {

@@ -1787,17 +1787,23 @@ __global__ void k_fp8_gemm_small_m(
         __nv_fp8_e4m3 f0, f1, f2, f3;
         f0.__x = wb.x; f1.__x = wb.y; f2.__x = wb.z; f3.__x = wb.w;
         float w0 = (float)f0 * sc, w1 = (float)f1 * sc, w2 = (float)f2 * sc, w3 = (float)f3 * sc;
-        for (int m = 0; m < M; ++m) {
-            float4 xv = ((const float4*)x)[(size_t)m * in_dim4 + idx4];
-            float a = acc[m];
-            a = fmaf(w0, xv.x, a); a = fmaf(w1, xv.y, a);
-            a = fmaf(w2, xv.z, a); a = fmaf(w3, xv.w, a);
-            acc[m] = a;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < M) {
+                float4 xv = ((const float4*)x)[(size_t)m * in_dim4 + idx4];
+                float a = acc[m];
+                a = fmaf(w0, xv.x, a); a = fmaf(w1, xv.y, a);
+                a = fmaf(w2, xv.z, a); a = fmaf(w3, xv.w, a);
+                acc[m] = a;
+            }
         }
     }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_sum(acc[m]);
-        if (lane == 0) y[(size_t)m * out_dim + row] = s;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < M) {
+            float s = warp_sum(acc[m]);
+            if (lane == 0) y[(size_t)m * out_dim + row] = s;
+        }
     }
 }
 
@@ -3200,17 +3206,23 @@ __global__ void k_fp8_wo_a_small_m(
         __nv_fp8_e4m3 f0, f1, f2, f3;
         f0.__x = wb.x; f1.__x = wb.y; f2.__x = wb.z; f3.__x = wb.w;
         float w0 = (float)f0 * sc, w1 = (float)f1 * sc, w2 = (float)f2 * sc, w3 = (float)f3 * sc;
-        for (int m = 0; m < M; ++m) {
-            float4 xv = ((const float4*)(o + (size_t)m * 32768 + (size_t)grp * 4096))[idx4];
-            float a = acc[m];
-            a = fmaf(w0, xv.x, a); a = fmaf(w1, xv.y, a);
-            a = fmaf(w2, xv.z, a); a = fmaf(w3, xv.w, a);
-            acc[m] = a;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            if (m < M) {
+                float4 xv = ((const float4*)(o + (size_t)m * 32768 + (size_t)grp * 4096))[idx4];
+                float a = acc[m];
+                a = fmaf(w0, xv.x, a); a = fmaf(w1, xv.y, a);
+                a = fmaf(w2, xv.z, a); a = fmaf(w3, xv.w, a);
+                acc[m] = a;
+            }
         }
     }
-    for (int m = 0; m < M; ++m) {
-        float s = warp_sum(acc[m]);
-        if (lane == 0) y[(size_t)m * 8192 + row] = s;
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        if (m < M) {
+            float s = warp_sum(acc[m]);
+            if (lane == 0) y[(size_t)m * 8192 + row] = s;
+        }
     }
 }
 
@@ -3548,22 +3560,32 @@ __global__ void k_bf12_csr_mma_m16(
         int r = wid * 4 + lane;
         int row = row0 + r;
         if (row < out_dim) {
-            float acc_m[16];
-            for (int m = 0; m < M; ++m) {
-                acc_m[m] = sm_red[0 * 256 + r * 16 + m] + sm_red[1 * 256 + r * 16 + m]
-                         + sm_red[2 * 256 + r * 16 + m] + sm_red[3 * 256 + r * 16 + m];
+            constexpr int M_CAP = M_GT8 ? 16 : 8;
+            float acc_m[M_CAP];
+            #pragma unroll
+            for (int m = 0; m < M_CAP; ++m) {
+                acc_m[m] = (m < M)
+                    ? (sm_red[0 * 256 + r * 16 + m] + sm_red[1 * 256 + r * 16 + m]
+                       + sm_red[2 * 256 + r * 16 + m] + sm_red[3 * 256 + r * 16 + m])
+                    : 0.0f;
             }
             uint32_t cb = csr_off[row], ce = csr_off[row + 1];
             for (uint32_t p = cb; p < ce; ++p) {
                 uint32_t cv = csr_cv[p];
                 uint32_t col = cv >> 16;
                 float wv = __uint_as_float((cv & 0xFFFFu) << 16);
-                for (int m = 0; m < M; ++m) {
-                    acc_m[m] = fmaf(wv, __bfloat162float(Xb[(size_t)m * in_dim + col]), acc_m[m]);
+                #pragma unroll
+                for (int m = 0; m < M_CAP; ++m) {
+                    if (m < M) {
+                        acc_m[m] = fmaf(wv, __bfloat162float(Xb[(size_t)m * in_dim + col]), acc_m[m]);
+                    }
                 }
             }
-            for (int m = 0; m < M; ++m) {
-                Y[(size_t)m * out_dim + row] = acc_m[m];
+            #pragma unroll
+            for (int m = 0; m < M_CAP; ++m) {
+                if (m < M) {
+                    Y[(size_t)m * out_dim + row] = acc_m[m];
+                }
             }
         }
     }
@@ -5913,7 +5935,7 @@ __global__ __launch_bounds__(N_HEADS == 32 ? 256 : 512, N_HEADS == 32 ? 2 : 1) v
     const int32_t* my_cidxs = comp_idxs ? (comp_idxs + (size_t)q * DS_IDX_TOPK) : nullptr;
 
     /* Double-buffered sh_K[2][16][520] (33.3 KiB) + sh_S (8-16 KiB) -> eliminates 3rd __syncthreads() per iter! */
-    __shared__ __nv_bfloat16 sh_K[2][16][520];
+    __shared__ alignas(16) __nv_bfloat16 sh_K[2][16][520];
     __shared__ float sh_S[N_HEADS / 16][4][16][16];
 
     int lm_row = lane & 7;
@@ -6131,9 +6153,9 @@ __global__ __launch_bounds__(512, 1) void k_flashmla_decode_splitk_sm120(
     int h_base = hg * 16;
     int d_base = dq * 128;
 
-    int anc_nodes[16];
-    int anc_comp[16];
-    int n_anc = 0, n_anc_comp = 0;
+    __shared__ int s_anc_nodes[16];
+    __shared__ int s_anc_comp[16];
+    __shared__ int s_n_anc, s_n_anc_comp;
     int qpos = start_pos + q;
     int win_start = 0, win_len = 0, hist_len = 0, ring_base_pos = 0;
     int n_comp_past = 0, n_comp_intree = 0;
@@ -6141,15 +6163,23 @@ __global__ __launch_bounds__(512, 1) void k_flashmla_decode_splitk_sm120(
     if (is_tree) {
         int depth = depths[q];
         qpos = start_pos + depth;
-        uint32_t amask = anc_mask[q];
-        for (int t = 0; t < chunk_m; ++t) {
-            if ((amask >> t) & 1u) {
-                anc_nodes[n_anc++] = t;
-                if (compress_ratio > 0 && tree_comp_lat != nullptr && (compress_ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
-                    anc_comp[n_anc_comp++] = t;
+        if (tid == 0) {
+            uint32_t amask = anc_mask[q];
+            int na = 0, nac = 0;
+            for (int t = 0; t < chunk_m; ++t) {
+                if ((amask >> t) & 1u) {
+                    s_anc_nodes[na++] = t;
+                    if (compress_ratio > 0 && tree_comp_lat != nullptr && (compress_ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
+                        s_anc_comp[nac++] = t;
+                    }
                 }
             }
+            s_n_anc = na;
+            s_n_anc_comp = nac;
         }
+        __syncthreads();
+        int n_anc = s_n_anc;
+        int n_anc_comp = s_n_anc_comp;
         int hist_start = prev_win + depth + 1 - DS_WIN_SIZE;
         if (hist_start < 0) hist_start = 0;
         if (hist_start > prev_win) hist_start = prev_win;
@@ -6236,7 +6266,7 @@ __global__ __launch_bounds__(512, 1) void k_flashmla_decode_splitk_sm120(
     const int hist_base_pos = start_pos - prev_win;
     const int32_t* my_cidxs = (comp_lens != nullptr && comp_idxs != nullptr) ? (comp_idxs + (size_t)q * DS_IDX_TOPK) : nullptr;
 
-    __shared__ __nv_bfloat16 sh_K[2][16][520];
+    __shared__ alignas(16) __nv_bfloat16 sh_K[2][16][520];
     __shared__ float sh_S[N_HEADS / 16][4][16][16];
 
     int lm_row = lane & 7;
@@ -6295,7 +6325,7 @@ __global__ __launch_bounds__(512, 1) void k_flashmla_decode_splitk_sm120(
                 ((uint4*)dst2)[0] = __ldg(src);
                 ((uint4*)dst2)[1] = __ldg(src + 1);
             } else if (kv_i < win_len) {
-                load_f32_row(dst2, d_kv + (size_t)anc_nodes[kv_i - hist_len] * DS_HEAD_DIM);
+                load_f32_row(dst2, d_kv + (size_t)s_anc_nodes[kv_i - hist_len] * DS_HEAD_DIM);
             } else if (kv_i < win_len + n_comp_past) {
                 int c_i = kv_i - win_len;
                 int g_abs = my_cidxs ? my_cidxs[c_i] : c_i;
@@ -6305,7 +6335,7 @@ __global__ __launch_bounds__(512, 1) void k_flashmla_decode_splitk_sm120(
                     load_nvfp4_row(dst2, g_abs);
                 }
             } else {
-                load_f32_row(dst2, tree_comp_lat + (size_t)anc_comp[kv_i - win_len - n_comp_past] * DS_HEAD_DIM);
+                load_f32_row(dst2, tree_comp_lat + (size_t)s_anc_comp[kv_i - win_len - n_comp_past] * DS_HEAD_DIM);
             }
         } else if (kv_i < win_len) {
             int logical_i = win_start + kv_i;
@@ -7161,7 +7191,7 @@ void k_flashmla_decode_multi_slot_mma_sm120(
     }
     int total_kv = win_len + n_comp;
 
-    __shared__ __nv_bfloat16 sh_K[2][16][520];
+    __shared__ alignas(16) __nv_bfloat16 sh_K[2][16][520];
     __shared__ float sh_S[N_HEADS / 16][4][16][16];
 
     int lm_row = lane & 7;
@@ -7541,17 +7571,24 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_paged_fp4(
     int qpos = start_pos + depth;
     uint32_t amask = anc_mask[m];
 
-    int anc_nodes[16];
-    int anc_comp[16];
-    int n_anc = 0, n_anc_comp = 0;
-    for (int t = 0; t < m_nodes; ++t) {
-        if ((amask >> t) & 1u) {
-            anc_nodes[n_anc++] = t;
-            if (ratio > 0 && tree_comp_lat != nullptr && (ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
-                anc_comp[n_anc_comp++] = t;
+    __shared__ int s_anc_nodes[16];
+    __shared__ int s_anc_comp[16];
+    __shared__ int s_n_anc, s_n_anc_comp;
+    if (lane == 0) {
+        int na = 0, nac = 0;
+        for (int t = 0; t < m_nodes; ++t) {
+            if ((amask >> t) & 1u) {
+                s_anc_nodes[na++] = t;
+                if (ratio > 0 && tree_comp_lat != nullptr && (ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
+                    s_anc_comp[nac++] = t;
+                }
             }
         }
+        s_n_anc = na;
+        s_n_anc_comp = nac;
     }
+    __syncwarp();
+    int n_anc = s_n_anc, n_anc_comp = s_n_anc_comp;
 
     const float4* q4 = (const float4*)(Q + ((size_t)m * N_HEADS + h) * DS_HEAD_DIM);
     float4 qreg[4];
@@ -7627,7 +7664,7 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_paged_fp4(
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = __ldg(src + j * 32 + lane);
         } else if (kv_i < win_len) {
-            int tn = anc_nodes[kv_i - hist_len];
+            int tn = s_anc_nodes[kv_i - hist_len];
             const float4* src = (const float4*)(chunk_win_kv + (size_t)(prev_win + tn) * DS_HEAD_DIM);
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = __ldg(src + j * 32 + lane);
@@ -7657,7 +7694,7 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_paged_fp4(
                 }
             }
         } else {
-            int tn = anc_comp[kv_i - win_len - n_comp_past];
+            int tn = s_anc_comp[kv_i - win_len - n_comp_past];
             const float4* src = (const float4*)(tree_comp_lat + (size_t)tn * DS_HEAD_DIM);
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = __ldg(src + j * 32 + lane);
@@ -7929,17 +7966,24 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_splitk_fp4(
     int qpos = start_pos + depth;
     uint32_t amask = anc_mask[m];
 
-    int anc_nodes[16];
-    int anc_comp[16];
-    int n_anc = 0, n_anc_comp = 0;
-    for (int t = 0; t < m_nodes; ++t) {
-        if ((amask >> t) & 1u) {
-            anc_nodes[n_anc++] = t;
-            if (ratio > 0 && tree_comp_lat != nullptr && (ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
-                anc_comp[n_anc_comp++] = t;
+    __shared__ int s_anc_nodes[16];
+    __shared__ int s_anc_comp[16];
+    __shared__ int s_n_anc, s_n_anc_comp;
+    if (lane == 0) {
+        int na = 0, nac = 0;
+        for (int t = 0; t < m_nodes; ++t) {
+            if ((amask >> t) & 1u) {
+                s_anc_nodes[na++] = t;
+                if (ratio > 0 && tree_comp_lat != nullptr && (ratio == 1 || (((start_pos + depths[t]) & 1) == 1))) {
+                    s_anc_comp[nac++] = t;
+                }
             }
         }
+        s_n_anc = na;
+        s_n_anc_comp = nac;
     }
+    __syncwarp();
+    int n_anc = s_n_anc, n_anc_comp = s_n_anc_comp;
 
     int hist_start = prev_win + depth + 1 - DS_WIN_SIZE;
     if (hist_start < 0) hist_start = 0;
@@ -8002,7 +8046,7 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_splitk_fp4(
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = ktv_load_bf16x4_f32(row, j * 32 + lane);
         } else if (kv_i < win_len) {
-            int tn = anc_nodes[kv_i - hist_len];
+            int tn = s_anc_nodes[kv_i - hist_len];
             const float4* src = (const float4*)(d_kv + (size_t)tn * DS_HEAD_DIM);
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = __ldg(src + j * 32 + lane);
@@ -8032,7 +8076,7 @@ __global__ __launch_bounds__(32, 16) void k_tree_sparse_latent_attn_splitk_fp4(
                 }
             }
         } else {
-            int tn = anc_comp[kv_i - win_len - n_comp_past];
+            int tn = s_anc_comp[kv_i - win_len - n_comp_past];
             const float4* src = (const float4*)(tree_comp_lat + (size_t)tn * DS_HEAD_DIM);
             #pragma unroll
             for (int j = 0; j < 4; ++j) kv[j] = __ldg(src + j * 32 + lane);
@@ -9085,9 +9129,11 @@ __global__ void k_router_topk_batch(
 
     __shared__ float s_wb[4], s_wr[4];
     __shared__ int   s_we[4];
+    __shared__ int   s_best_ids[8];
+    __shared__ float s_best_raw[8];
 
     if (nw == 4 && num_experts == DS_EXPERTS) {
-        /* 4-warp fast path: 128 threads x 3 experts/thread = 384 exact (0 LMEM spill, 4x parallel expf/log1pf!) */
+        /* 4-warp fast path: 128 threads x 3 experts/thread = 384 exact (0 STACK spill, 4x parallel expf/log1pf!) */
         float my_b0, my_b1, my_b2, my_r0, my_r1, my_r2;
         auto eval_e = [&](int e, float& ob, float& orr) {
             float v = lg[e];
@@ -9101,8 +9147,6 @@ __global__ void k_router_topk_batch(
         eval_e(e1, my_b1, my_r1);
         eval_e(e2, my_b2, my_r2);
 
-        int best_ids[8];
-        float best_raw[8];
         for (int k = 0; k < top_k; ++k) {
             float lb = my_b0, lr = my_r0; int le = e0;
             if (my_b1 > lb || (my_b1 == lb && e1 < le)) { lb = my_b1; lr = my_r1; le = e1; }
@@ -9126,18 +9170,20 @@ __global__ void k_router_topk_batch(
             if (ge == e0) my_b0 = -1e30f;
             else if (ge == e1) my_b1 = -1e30f;
             else if (ge == e2) my_b2 = -1e30f;
-            best_ids[k] = (ge >= 0 && ge < num_experts) ? ge : 0;
-            best_raw[k] = gr;
+            if (tid == 0) {
+                s_best_ids[k] = (ge >= 0 && ge < num_experts) ? ge : 0;
+                s_best_raw[k] = gr;
+            }
             __syncthreads();
         }
         if (tid == 0) {
             float sum = 1e-20f;
-            for (int k = 0; k < top_k; ++k) sum += best_raw[k];
+            for (int k = 0; k < top_k; ++k) sum += s_best_raw[k];
             float mult = DS_ROUTE_SCALE / sum;
             for (int k = 0; k < top_k; ++k) {
-                int eid = best_ids[k];
+                int eid = s_best_ids[k];
                 uint8_t ic = residency ? residency[eid] : 0;
-                float wt = best_raw[k] * mult;
+                float wt = s_best_raw[k] * mult;
                 size_t idx = (size_t)m * top_k + k;
                 out_ids[idx] = (uint16_t)eid;
                 out_is_cpu[idx] = ic;
@@ -9156,28 +9202,25 @@ __global__ void k_router_topk_batch(
         return;
     }
 
-    /* Generic 1-warp fallback (e.g. MTP num_experts=128) */
-    float my_b[12], my_r[12];
-    int my_e[12];
-    int n_mine = 0;
+    /* Generic 1-warp fallback (e.g. MTP num_experts=128): SMEM-backed -> 0 STACK spill! */
+    __shared__ float s_my_b[DS_EXPERTS];
+    __shared__ float s_my_r[DS_EXPERTS];
     for (int e = lane; e < num_experts; e += 32) {
         float v = lg[e];
         float sp = (v > 20.0f) ? v : log1pf(__expf(v));
         float sc = sqrtf(fmaxf(sp, 0.0f));
-        my_b[n_mine] = sc + bias_ptr[e];
-        my_r[n_mine] = sc;
-        my_e[n_mine] = e;
-        n_mine++;
+        s_my_b[e] = sc + bias_ptr[e];
+        s_my_r[e] = sc;
     }
+    __syncwarp();
 
-    int best_ids[8];
-    float best_raw[8];
     for (int k = 0; k < top_k; ++k) {
         float lb = -1e30f, lr = 0.0f;
-        int le = lane, lidx = -1;
-        for (int j = 0; j < n_mine; ++j) {
-            if (my_b[j] > lb || (my_b[j] == lb && my_e[j] < le)) {
-                lb = my_b[j]; lr = my_r[j]; le = my_e[j]; lidx = j;
+        int le = lane;
+        for (int e = lane; e < num_experts; e += 32) {
+            float bv = s_my_b[e];
+            if (bv > lb || (bv == lb && e < le)) {
+                lb = bv; lr = s_my_r[e]; le = e;
             }
         }
         float wb = lb, wr = lr;
@@ -9189,19 +9232,22 @@ __global__ void k_router_topk_batch(
             int oe = __shfl_xor_sync(0xFFFFFFFFu, we, off);
             if (ob > wb || (ob == wb && oe < we)) { wb = ob; wr = orr; we = oe; }
         }
-        if (lidx >= 0 && le == we) my_b[lidx] = -1e30f;
-        best_ids[k] = (we >= 0 && we < num_experts) ? we : 0;
-        best_raw[k] = wr;
+        if (lane == 0) {
+            if (we >= 0 && we < num_experts) s_my_b[we] = -1e30f;
+            s_best_ids[k] = (we >= 0 && we < num_experts) ? we : 0;
+            s_best_raw[k] = wr;
+        }
+        __syncwarp();
     }
 
     if (lane == 0) {
         float sum = 1e-20f;
-        for (int k = 0; k < top_k; ++k) sum += best_raw[k];
+        for (int k = 0; k < top_k; ++k) sum += s_best_raw[k];
         float mult = DS_ROUTE_SCALE / sum;
         for (int k = 0; k < top_k; ++k) {
-            int eid = best_ids[k];
+            int eid = s_best_ids[k];
             uint8_t ic = residency ? residency[eid] : 0;
-            float wt = best_raw[k] * mult;
+            float wt = s_best_raw[k] * mult;
             size_t idx = (size_t)m * top_k + k;
             out_ids[idx] = (uint16_t)eid;
             out_is_cpu[idx] = ic;
@@ -32163,14 +32209,44 @@ static inline int kv_import_pages_batched(KtvRuntime* rt, const int32_t* page_id
                 rt->d_kv_pool_comp_w, rt->d_kv_pool_comp_s, rt->d_kv_pool_idx_w, rt->d_kv_pool_idx_s
             );
             if (rt->tp2_attn_enabled && rt->d1_kv_pool_comp_w && rt->d1_kv_pool_comp_s) {
-                cudaStreamSynchronize(0);
                 const size_t cw_pg = (size_t)KV_PAGE_SLOTS * 256;
                 const size_t cs_pg = (size_t)KV_PAGE_SLOTS * 32;
+#if CUDART_VERSION >= 13000
+                const size_t n_ops = cnt * 2;
+                std::vector<void*> dsts(n_ops), srcs(n_ops);
+                std::vector<size_t> szs(n_ops);
+                for (size_t j = 0; j < cnt; ++j) {
+                    size_t pp = (size_t)page_ids[off + j];
+                    dsts[2 * j]     = rt->d1_kv_pool_comp_w + pp * cw_pg;
+                    srcs[2 * j]     = rt->d_kv_pool_comp_w  + pp * cw_pg;
+                    szs[2 * j]      = cw_pg;
+                    dsts[2 * j + 1] = rt->d1_kv_pool_comp_s + pp * cs_pg;
+                    srcs[2 * j + 1] = rt->d_kv_pool_comp_s  + pp * cs_pg;
+                    szs[2 * j + 1]  = cs_pg;
+                }
+                cudaMemcpyAttributes attr{};
+                attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                attr.srcLocHint.type = cudaMemLocationTypeDevice;
+                attr.srcLocHint.id = 0;
+                attr.dstLocHint.type = cudaMemLocationTypeDevice;
+                attr.dstLocHint.id = 1;
+                size_t attr_idx = 0;
+                if (cudaMemcpyBatchAsync(dsts.data(), srcs.data(), szs.data(), n_ops, &attr, &attr_idx, 1, 0) != cudaSuccess) {
+                    cudaStreamSynchronize(0);
+                    for (size_t j = 0; j < cnt; ++j) {
+                        size_t pp = (size_t)page_ids[off + j];
+                        cudaMemcpyPeerAsync(rt->d1_kv_pool_comp_w + pp * cw_pg, 1, rt->d_kv_pool_comp_w + pp * cw_pg, 0, cw_pg, 0);
+                        cudaMemcpyPeerAsync(rt->d1_kv_pool_comp_s + pp * cs_pg, 1, rt->d_kv_pool_comp_s + pp * cs_pg, 0, cs_pg, 0);
+                    }
+                }
+#else
+                cudaStreamSynchronize(0);
                 for (size_t j = 0; j < cnt; ++j) {
                     size_t pp = (size_t)page_ids[off + j];
                     cudaMemcpyPeerAsync(rt->d1_kv_pool_comp_w + pp * cw_pg, 1, rt->d_kv_pool_comp_w + pp * cw_pg, 0, cw_pg, 0);
                     cudaMemcpyPeerAsync(rt->d1_kv_pool_comp_s + pp * cs_pg, 1, rt->d_kv_pool_comp_s + pp * cs_pg, 0, cs_pg, 0);
                 }
+#endif
             }
         }
         return 0;
