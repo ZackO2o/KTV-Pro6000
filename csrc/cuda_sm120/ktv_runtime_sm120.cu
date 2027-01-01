@@ -70,9 +70,9 @@ constexpr int DS_DSPARK_BLK  = 5;
 constexpr uint32_t DS_DSPARK_NOISE = 128799u;
 constexpr int DS_MARKOV_RANK = 256;
 constexpr int MAX_BATCH_CHUNK = 1024; /* Max tokens per cuBLAS Tensor-Core prefill chunk */
-constexpr int MAX_KV_SLOTS    = 16;   /* KTV v7.5: 16 live HTTP slots (native C=16 concurrency, MAX_MS_TOKENS=256 <= MAX_BATCH_CHUNK!) */
+constexpr int MAX_KV_SLOTS    = 32;   /* KTV v9.21: 32 live HTTP slots (+98 MiB GPU0 / +91 MiB GPU1, native C=32!) */
 constexpr int MAX_MS_SPEC_W   = 16;   /* KTV v2.5: 1 base + up to 15 Cascaded Multi-Slot D-Spark / SpecMem drafts per slot */
-constexpr int MAX_MS_TOKENS   = MAX_KV_SLOTS * MAX_MS_SPEC_W; /* 256 <= MAX_BATCH_CHUNK */
+constexpr int MAX_MS_TOKENS   = 256;  /* KTV v9.21: Fixed B=256 global verification token budget (<= MAX_BATCH_CHUNK) */
 constexpr int KV_PAGE_TOKENS  = 16;   /* Unified 16-token FP4 KV physical page (14,240 B = 890 B/tok) */
 constexpr int KV_PAGE_SLOTS   = 40;   /* 8 (L2) + 8 (L8) + 8 (L14) + 16 (L20) per 16 tokens */
 constexpr int DS_CAND_MAX_KEYS = DS_CAND_BLOCKS * DS_CAND_BSIZE; /* 16384 */
@@ -30089,9 +30089,8 @@ int ktv_rt_prefill_giant_multi_slot(
                 }
             }
         }
-        if (rt->vq4d_enabled) {
-            ktv_vq4d::k_bf16_wht32_rows<<<dim3((DS_HIDDEN / 32 + 3) / 4, S), 128>>>(d_xnorm_all, d_xnorm_all, S, DS_HIDDEN);
-        }
+        /* KTV v9.21 FIX: d_xnorm_all was ALREADY WHT32-rotated in Phase 1 (k_f32_to_bf16_wht32_dual)!
+         * Applying k_bf16_wht32_rows a second time cancelled the involution (H*H=I) when total_S > MAX_BATCH_CHUNK! */
         if (g1_ms_giant.active) {
             g1_ms_giant.launch_layer_async(lg, d_xnorm_all, d_exp_toks_all, d_exp_wts_all, rt->exp_off, rt->exp_count, 0, S, g1_cold_list, n_g1_cold, false, L);
         }

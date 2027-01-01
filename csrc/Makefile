@@ -7,7 +7,7 @@ AR   := ar
 BUILD_DIR := build
 CXXFLAGS := -O3 -std=c++20 -fPIC -march=native -mavx512f -mavx512bw -mavx512vl -mavx512vbmi -mavx512bf16 -mavx512vnni -Wall -Wextra
 CFLAGS   := -O3 -std=c11 -fPIC -Wall -Wextra
-NVCCFLAGS := -O3 -std=c++17 -ccbin $(CXX) -gencode arch=compute_120a,code=sm_120a --allow-unsupported-compiler --compiler-options "-fPIC -O3"
+NVCCFLAGS := -O3 -std=c++17 -ccbin $(CXX) -gencode arch=compute_120a,code=sm_120a --allow-unsupported-compiler --compiler-options "-fPIC -O3 -march=native"
 
 all: $(BUILD_DIR)/libktv_cpu_zen5.a $(BUILD_DIR)/libktv_io_engram.a $(BUILD_DIR)/libktv_cuda_sm120.a
 

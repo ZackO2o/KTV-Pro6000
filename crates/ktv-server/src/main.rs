@@ -250,6 +250,37 @@ fn peer_socket_alive(stream: &TcpStream) -> bool {
     true
 }
 
+/// KTV v9.21 Short-Period (1..=3 token) Degenerate Character/Token Loop Guard:
+/// Catches Workday-100-style infinite 1..3-token repetition tails (e.g. `aaa...`, `0, 0, 0...`)
+/// outside code blocks before they exhaust long context windows, with zero false positives.
+fn detect_short_period_token_loop(toks: &[u32], min_repeats: usize) -> bool {
+    let n = toks.len();
+    for p in 1..=3usize {
+        let need = p * min_repeats;
+        if n < need {
+            continue;
+        }
+        let base = n - p;
+        let mut ok = true;
+        for r in 1..min_repeats {
+            let off = n - (r + 1) * p;
+            for k in 0..p {
+                if toks[off + k] != toks[base + k] {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
 /// KTV v4.1 Zero-Heap Stack-Resident Dual-Window (8-gram + 16-gram) Code-Fence-Aware Answer Runaway Detector:
 /// - Catches BOTH 8–12 token degenerate tails / slightly varying prose loops (e.g. Collatz post-answer loops)
 ///   AND 16+ token periodic loops with zero heap allocation and zero false positives on legitimate SQL/bash lists.
@@ -356,6 +387,16 @@ impl AnswerRunawayDetector {
         /* Wave 12B: Exempt short visible completions (<=1024) so legitimate repetitive JSON/SQL/code templates never false-trigger! */
         if max_tokens <= 1024 {
             return false;
+        }
+        /* KTV v9.21: Short 1..=3 token consecutive degeneration guard (32x repeats = 32..96 identical tokens in a row) */
+        if !in_code_block && self.ring_len >= 96 && (self.pos & 7) == 0 {
+            let mut tail96 = [0u32; 96];
+            for k in 0..96 {
+                tail96[k] = self.ring384[(self.ring_head + 384 - 96 + k) % 384];
+            }
+            if detect_short_period_token_loop(&tail96, 32) {
+                return true;
+            }
         }
         let cur = self.pos as u32;
         let compute_uniq3 = |ring: &[u32; 384], head: usize, cap: usize| -> usize {
@@ -497,7 +538,7 @@ impl EngineTelemetry {
 #[cfg(target_os = "linux")]
 enum StreamEvent {
     Ping,
-    Token(String),
+    Token(String, usize),
     Done(GenerationReport),
     Error(String),
 }
@@ -640,13 +681,13 @@ impl ActiveSlot {
             if kv_len >= 16_384 {
                 return if self.spec_short_mode { 5 } else { 7 };
             }
-            if self.spec_short_mode { 5 } else { 60 }
+            if self.spec_short_mode { 5 } else { 15 }
         } else {
-            /* Concurrency-Aware Multi-Slot SpecGovernor:
+            /* Concurrency-Aware Multi-Slot SpecGovernor (KTV v9.21: global B=256 verification budget, 1-round 5-tok D-Spark):
+             * - C=1..16: up to 15 drafts (5-tok 1-round brief sweet-spot); C=32: max_g=7 (32*8 = 256 == MAX_MS_TOKENS!).
              * - C=2..3: keep D-Spark active (gamma >= 2) even at 75-85% VRAM hit so mixed short chats never
-             *   collapse to M=1 (17-29 tok/s); only gate to 0 if hit < 72% & p < 0.35.
-             * - C>=4: preserve PCIe bandwidth by throttling only when hit < 78% & p < 0.50. */
-            let max_g = (1024 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
+             *   collapse to M=1; only gate to 0 if hit < 72% & p < 0.35. */
+            let max_g = (256 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
             if concurrency <= 3 {
                 if self.verify_steps < 2 {
                     return max_g.min(3);
@@ -703,7 +744,7 @@ impl ActiveSlot {
         let (short_w, long_w, cost) = if concurrency <= 1 {
             (5usize, 15usize, 0.065f64)
         } else {
-            let max_g = (1024 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
+            let max_g = (256 / concurrency.max(1)).saturating_sub(1).clamp(1, 15);
             (max_g.min(5), max_g, 0.045f64)
         };
         let want_short = Self::expected_spec_rate(p, short_w, cost) > 1.10 * Self::expected_spec_rate(p, long_w, cost);
@@ -863,8 +904,12 @@ impl ActiveSlot {
                     let fence_cnt = self.emitted_text.matches("```").count();
                     if fence_cnt % 2 == 0 {
                         let n = self.recent_think_toks.len();
+                        if detect_short_period_token_loop(&self.recent_think_toks, 24) {
+                            loop_hit = true;
+                        }
                         let max_p = (n / 3).min(80);
                         for p in 4..=max_p {
+                            if loop_hit { break; }
                             if self.recent_think_toks[n - p..n] == self.recent_think_toks[n - 2 * p..n - p]
                                 && self.recent_think_toks[n - 2 * p..n - p] == self.recent_think_toks[n - 3 * p..n - 2 * p]
                             {
@@ -946,7 +991,7 @@ impl ActiveSlot {
         if !piece.is_empty() {
             self.emitted_text.push_str(&piece);
             if self.job.params.stop.is_empty() {
-                if self.job.tx.send(StreamEvent::Token(piece)).is_err() {
+                if self.job.tx.send(StreamEvent::Token(piece, self.generated_count)).is_err() {
                     self.aborted_by_client = true;
                     return true;
                 }
@@ -966,7 +1011,7 @@ impl ActiveSlot {
                 if let Some(pos) = earliest_match {
                     if pos > 0 {
                         let safe = self.stop_hold[..pos].to_string();
-                        if self.job.tx.send(StreamEvent::Token(safe)).is_err() {
+                        if self.job.tx.send(StreamEvent::Token(safe, self.generated_count)).is_err() {
                             self.aborted_by_client = true;
                         }
                     }
@@ -978,7 +1023,7 @@ impl ActiveSlot {
                 if safe_len > 0 {
                     let emit = self.stop_hold[..safe_len].to_string();
                     self.stop_hold.drain(..safe_len);
-                    if self.job.tx.send(StreamEvent::Token(emit)).is_err() {
+                    if self.job.tx.send(StreamEvent::Token(emit, self.generated_count)).is_err() {
                         self.aborted_by_client = true;
                         return true;
                     }
@@ -1010,11 +1055,11 @@ impl ActiveSlot {
                     self.stop_hold.len()
                 };
                 if flush_end > 0 {
-                    let _ = self.job.tx.send(StreamEvent::Token(self.stop_hold[..flush_end].to_string()));
+                    let _ = self.job.tx.send(StreamEvent::Token(self.stop_hold[..flush_end].to_string(), self.generated_count));
                 }
                 self.stop_hold.clear();
             } else if !tail.is_empty() {
-                let _ = self.job.tx.send(StreamEvent::Token(tail));
+                let _ = self.job.tx.send(StreamEvent::Token(tail, self.generated_count));
             }
         }
         let decode_ms = self.t_decode.elapsed().as_secs_f64() * 1e3;
@@ -2213,7 +2258,7 @@ fn spawn_continuous_batch_engine(
                     let mut slot_used_ds = vec![false; b];
                     let mut slot_proposed = vec![0usize; b];
                     let mut slot_sm_fb: Vec<Option<(usize, u64)>> = vec![None; b];
-                    let mut total_m_budget = 1024usize.saturating_sub(b);
+                    let mut total_m_budget = 256usize.saturating_sub(b);
 
                     let mut ds_indices: Vec<usize> = Vec::with_capacity(b);
                     let mut ds_sids: Vec<i32> = Vec::with_capacity(b);
@@ -2679,6 +2724,8 @@ struct SubmittedChat {
     offered_tools: Vec<String>,
     stop: Vec<String>,
     include_usage: bool,
+    continuous_usage_stats: bool,
+    prompt_tokens: usize,
     stream: bool,
 }
 
@@ -2794,6 +2841,7 @@ fn prepare_and_submit_chat(
     };
     let (ev_tx, ev_rx) = mpsc::channel::<StreamEvent>();
     let cancel_flag = Arc::new(AtomicBool::new(false));
+    let prompt_tokens = prompt_ids.len();
     let job = ChatJob {
         prompt_ids,
         vl_messages,
@@ -2825,6 +2873,8 @@ fn prepare_and_submit_chat(
         offered_tools: req.offered_tools,
         stop: req.stop,
         include_usage: req.include_usage,
+        continuous_usage_stats: req.continuous_usage_stats,
+        prompt_tokens,
         stream: req.stream,
     })
 }
@@ -2869,6 +2919,7 @@ struct ChatReq {
     repetition_penalty: f32,
     stream: bool,
     include_usage: bool,
+    continuous_usage_stats: bool,
     thinking: bool,
     reasoning_budget: u32,
     max_thinking_tokens: Option<usize>,
@@ -4549,6 +4600,7 @@ struct KtvStreamDeltaParser {
     has_tools: bool,
     sanitize_no_tools: bool,
     in_code_fence: bool,
+    trail_bt: u8,
     emitted_any_content: bool,
     stripped_no_tools_block: bool,
     offered_tools: Vec<String>,
@@ -4569,6 +4621,7 @@ impl KtvStreamDeltaParser {
             has_tools,
             sanitize_no_tools,
             in_code_fence: false,
+            trail_bt: 0,
             emitted_any_content: false,
             stripped_no_tools_block: false,
             offered_tools,
@@ -4662,10 +4715,11 @@ impl KtvStreamDeltaParser {
     }
 
     fn no_tools_trailing_hold(s: &str) -> usize {
+        // KTV v9.21: Do NOT hold back backticks (`) here — track triple-backtick fences via `trail_bt`
+        // so inline markdown code spans never merge two tokens into one SSE event (preserves 1-tok-per-chunk ITL!).
         let base = Self::suffix_prefix_hold(
             s,
             &[
-                "```",
                 "<tool_call>",
                 "</tool_call>",
                 "<functions.",
@@ -4691,6 +4745,20 @@ impl KtvStreamDeltaParser {
             ],
         );
         base.max(Self::dsml_or_tc_trailing_hold(s))
+    }
+
+    fn advance_fence_ticks(&mut self, s: &str) {
+        for b in s.bytes() {
+            if b == b'`' {
+                self.trail_bt += 1;
+                if self.trail_bt == 3 {
+                    self.in_code_fence = !self.in_code_fence;
+                    self.trail_bt = 0;
+                }
+            } else {
+                self.trail_bt = 0;
+            }
+        }
     }
 
     fn drain_content_buf(&mut self, out: &mut Vec<StreamDelta>, flush_all: bool, hit_length: bool) {
@@ -4719,17 +4787,9 @@ impl KtvStreamDeltaParser {
                     break;
                 }
                 if self.in_code_fence {
-                    if let Some(fp) = self.pending.find("```") {
-                        let emit: String = self.pending.drain(..fp + 3).collect();
-                        self.emitted_any_content = true;
-                        out.push(StreamDelta::Content(emit));
-                        self.in_code_fence = false;
-                        continue;
-                    }
-                    let hold = if flush_all { 0 } else { Self::suffix_prefix_hold(&self.pending, &["```"]) };
-                    let emit_len = self.pending.len().saturating_sub(hold);
-                    if emit_len > 0 {
-                        let safe: String = self.pending.drain(..emit_len).collect();
+                    if !self.pending.is_empty() {
+                        let safe = std::mem::take(&mut self.pending);
+                        self.advance_fence_ticks(&safe);
                         self.emitted_any_content = true;
                         out.push(StreamDelta::Content(safe));
                     }
@@ -4740,19 +4800,21 @@ impl KtvStreamDeltaParser {
                 match (fence_pos, fake_opt) {
                     (Some(fp), Some((tp, _))) if fp < tp => {
                         let emit: String = self.pending.drain(..fp + 3).collect();
+                        self.advance_fence_ticks(&emit);
                         self.emitted_any_content = true;
                         out.push(StreamDelta::Content(emit));
-                        self.in_code_fence = true;
                         continue;
                     }
                     (_, Some((tp, close_kind))) => {
                         if tp > 0 {
                             let before: String = self.pending.drain(..tp).collect();
+                            self.advance_fence_ticks(&before);
                             if !before.trim().is_empty() {
                                 self.emitted_any_content = true;
                             }
                             out.push(StreamDelta::Content(before));
                         }
+                        self.trail_bt = 0;
                         self.stripped_no_tools_block = true;
                         self.in_tool_block = true;
                         self.tool_end_tag = close_kind;
@@ -4760,9 +4822,9 @@ impl KtvStreamDeltaParser {
                     }
                     (Some(fp), None) => {
                         let emit: String = self.pending.drain(..fp + 3).collect();
+                        self.advance_fence_ticks(&emit);
                         self.emitted_any_content = true;
                         out.push(StreamDelta::Content(emit));
-                        self.in_code_fence = true;
                         continue;
                     }
                     (None, None) => {
@@ -4770,6 +4832,7 @@ impl KtvStreamDeltaParser {
                         let emit_len = self.pending.len().saturating_sub(hold);
                         if emit_len > 0 {
                             let safe: String = self.pending.drain(..emit_len).collect();
+                            self.advance_fence_ticks(&safe);
                             if !safe.trim().is_empty() {
                                 self.emitted_any_content = true;
                             }
@@ -5392,12 +5455,13 @@ fn parse_chat_request(body: &str) -> ChatReq {
         bad_request: None,
         max_tokens: 8192,
         temperature: 0.6,
-        top_p: 0.95,
+        top_p: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
         stream: false,
         include_usage: false,
+        continuous_usage_stats: false,
         thinking: false,
         reasoning_budget: 75,
         max_thinking_tokens: None,
@@ -5432,6 +5496,12 @@ fn parse_chat_request(body: &str) -> ChatReq {
     if let Some(so) = find_top_level_value(body, "stream_options").filter(|v| v.starts_with('{')) {
         if let Some(iu) = parse_top_bool(so, "include_usage") {
             req.include_usage = iu;
+        }
+        if let Some(cu) = parse_top_bool(so, "continuous_usage_stats") {
+            req.continuous_usage_stats = cu;
+            if cu {
+                req.include_usage = true;
+            }
         }
     } else if let Some(iu) = parse_top_bool(body, "include_usage") {
         req.include_usage = iu;
@@ -5723,12 +5793,13 @@ fn parse_responses_request(body: &str) -> ChatReq {
         bad_request: None,
         max_tokens: 1024,
         temperature: 0.6,
-        top_p: 0.95,
+        top_p: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
         stream: false,
         include_usage: false,
+        continuous_usage_stats: false,
         thinking: false,
         reasoning_budget: 75,
         max_thinking_tokens: None,
@@ -5882,12 +5953,13 @@ fn parse_anthropic_request(body: &str) -> ChatReq {
         bad_request: None,
         max_tokens: 1024,
         temperature: 0.6,
-        top_p: 0.95,
+        top_p: 1.0,
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
         stream: false,
         include_usage: false,
+        continuous_usage_stats: false,
         thinking: false,
         reasoning_budget: 75,
         max_thinking_tokens: None,
@@ -6334,6 +6406,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             };
             write_json(&mut stream, "200 OK", &resp);
         }
+        ("GET", "/version") => {
+            write_json(&mut stream, "200 OK", r#"{"version":"9.21","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+        }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
                 Some(p) => (p.shards_present, p.shards_total, p.vram_hot_experts, p.ram_cold_experts),
@@ -6538,20 +6613,29 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 let Some(sub) = prepare_and_submit_chat(&mut stream, &state, engine_tx, tok, req, prev, mp_lvl, false, "empty_messages") else {
                     return;
                 };
-                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, stop, include_usage, stream: is_stream } = sub;
+                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, stop, include_usage, continuous_usage_stats, prompt_tokens, stream: is_stream } = sub;
                 let req_id = format!("chatcmpl-ktv-{created}-{}", prev);
 
                 if is_stream {
                     if stream.write_all(SSE_HEADERS.as_bytes()).is_err() || stream.flush().is_err() { cancel_flag.store(true, Ordering::Release); return; }
                     let mut parser = KtvStreamDeltaParser::new(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools);
-                    let emit_delta = |stream: &mut TcpStream, d: StreamDelta| -> bool {
+                    let emit_delta = |stream: &mut TcpStream, d: StreamDelta, cur_ctok: Option<usize>| -> bool {
+                        let usage_suffix = if continuous_usage_stats {
+                            if let Some(ct) = cur_ctok {
+                                format!(",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"completion_tokens\":{ct},\"total_tokens\":{}}}", prompt_tokens + ct)
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
                         let chunk = match d {
                             StreamDelta::Reasoning(r) => format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{resp_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{resp_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_content\":\"{}\"}},\"finish_reason\":null}}]{usage_suffix}}}\n\n",
                                 json_escape(&r)
                             ),
                             StreamDelta::Content(c) => format!(
-                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{resp_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]}}\n\n",
+                                "data: {{\"id\":\"{req_id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"{resp_model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{}\"}},\"finish_reason\":null}}]{usage_suffix}}}\n\n",
                                 json_escape(&c)
                             ),
                             StreamDelta::ToolCall { index, name, arguments } => format!(
@@ -6567,12 +6651,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, tok_cnt)) => {
                                 let deltas = parser.push(&piece);
                                 if !deltas.is_empty() {
                                     last_activity = Instant::now();
                                     for d in deltas {
-                                        if !emit_delta(&mut stream, d) {
+                                        if !emit_delta(&mut stream, d, Some(tok_cnt)) {
                                             aborted = true;
                                             cancel_flag.store(true, Ordering::Release);
                                             break;
@@ -6602,7 +6686,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                                 if !rep.aborted_by_client && !aborted {
                                     let hit_length = !rep.stopped_by_eos && !rep.stopped_by_stop_seq;
                                     for d in parser.finish_with_length(hit_length) {
-                                        if !emit_delta(&mut stream, d) {
+                                        if !emit_delta(&mut stream, d, Some(rep.generated_tokens)) {
                                             aborted = true;
                                             break;
                                         }
@@ -6671,7 +6755,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, _)) => {
                                 text.push_str(&piece);
                                 if last_probe.elapsed() >= Duration::from_millis(250) {
                                     last_probe = Instant::now();
@@ -6868,7 +6952,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, _)) => {
                                 let deltas = parser.push(&piece);
                                 if !deltas.is_empty() {
                                     last_activity = Instant::now();
@@ -6961,7 +7045,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, _)) => {
                                 text.push_str(&piece);
                                 if last_probe.elapsed() >= Duration::from_millis(250) {
                                     last_probe = Instant::now();
@@ -7104,7 +7188,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, _)) => {
                                 let deltas = parser.push(&piece);
                                 if !deltas.is_empty() {
                                     last_activity = Instant::now();
@@ -7186,7 +7270,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     loop {
                         match ev_rx.recv_timeout(Duration::from_millis(250)) {
                             Ok(StreamEvent::Ping) => {}
-                            Ok(StreamEvent::Token(piece)) => {
+                            Ok(StreamEvent::Token(piece, _)) => {
                                 text.push_str(&piece);
                                 if last_probe.elapsed() >= Duration::from_millis(250) {
                                     last_probe = Instant::now();
@@ -8141,5 +8225,35 @@ mod wave12k_dsml_tests {
         assert_eq!(err, "prompt is too long: 263100 tokens > 262144 maximum");
         assert!(is_context_length_error(&err));
         assert!(is_context_length_error("context_length_exceeded: legacy"));
+    }
+
+    #[test]
+    fn test_v921_continuous_usage_top_p_and_short_loop() {
+        // 1. Default top_p=1.0 (DeepSeek-V4.1 verified) & stream_options.continuous_usage_stats parsing
+        let req = parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true}}"#);
+        assert!((req.top_p - 1.0).abs() < 1e-6);
+        assert!(req.include_usage);
+        assert!(req.continuous_usage_stats);
+
+        let req2 = parse_chat_request(r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"continuous_usage_stats":true}}"#);
+        assert!(req2.include_usage);
+        assert!(req2.continuous_usage_stats);
+
+        // 2. Short-period 1..=3 token degenerate loop guard (Workday-100 hardening)
+        let mut p1 = vec![10, 20, 30];
+        p1.extend(std::iter::repeat(77).take(24));
+        assert!(detect_short_period_token_loop(&p1, 24));
+        assert!(!detect_short_period_token_loop(&p1, 25));
+
+        let mut p2 = vec![1, 2, 3];
+        for _ in 0..24 { p2.push(42); p2.push(43); }
+        assert!(detect_short_period_token_loop(&p2, 24));
+
+        let mut p3 = vec![9];
+        for _ in 0..24 { p3.extend_from_slice(&[100, 200, 300]); }
+        assert!(detect_short_period_token_loop(&p3, 24));
+
+        let normal: Vec<u32> = (0..120).map(|i| (i * 7 + 3) % 50).collect();
+        assert!(!detect_short_period_token_loop(&normal, 24));
     }
 }

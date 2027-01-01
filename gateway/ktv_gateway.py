@@ -1386,14 +1386,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         break
                     if ttft_ms is None and (b'"content":"' in payload_bytes or b'"reasoning_content":"' in payload_bytes or b'"tool_calls":' in payload_bytes):
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
-                    # KTV v9.19 True Zero-Copy SSE Fast Path: bypass Python json.loads() on 99%+ normal
-                    # token chunks (zero GIL contention under C=16 bursts) while preserving 100% DSML
-                    # zero-leak safety (any '<', 'DSML', non-empty guard buffer, or finish_reason parses).
+                    # KTV v9.21 True Zero-Copy SSE Fast Path: bypass Python json.loads() on 99%+ normal
+                    # token chunks (including continuous_usage_stats per-token usage chunks!) while
+                    # preserving 100% DSML zero-leak safety and final summary usage parsing.
                     need_parse = (
                         b"tool_calls" in payload_bytes
                         or b"DSML" in payload_bytes
                         or b"<" in payload_bytes
-                        or b'"usage":' in payload_bytes
+                        or (b'"usage":' in payload_bytes and b'"choices":[]' in payload_bytes)
                         or b'"finish_reason":"' in payload_bytes
                         or b'"ktv_stats":' in payload_bytes
                         or bool(c_guard._buf)
