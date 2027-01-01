@@ -71,6 +71,64 @@ def inc_stat(key: str, n: int = 1) -> None:
         STATS[key] = STATS.get(key, 0) + n
 
 
+_ERR_LOG_LOCK = threading.Lock()
+_LAST_CONN_ERR_TS = 0.0
+_SUPPRESSED_CONN_ERRS = 0
+
+
+def _log_backend_err(tag: str, exc: object) -> None:
+    """Rate-limit repetitive Connection refused boot noise while preserving all other backend errors."""
+    global _LAST_CONN_ERR_TS, _SUPPRESSED_CONN_ERRS
+    msg = redact_log(exc)
+    if "Connection refused" in msg:
+        now = time.monotonic()
+        with _ERR_LOG_LOCK:
+            if now - _LAST_CONN_ERR_TS < 5.0:
+                _SUPPRESSED_CONN_ERRS += 1
+                return
+            sup = _SUPPRESSED_CONN_ERRS
+            _SUPPRESSED_CONN_ERRS = 0
+            _LAST_CONN_ERR_TS = now
+        suffix = f" (+{sup} suppressed)" if sup else ""
+        sys.stderr.write(f"[ktv-gateway] {tag}: {msg}{suffix}\n")
+        sys.stderr.flush()
+    else:
+        sys.stderr.write(f"[ktv-gateway] {tag}: {msg}\n")
+        sys.stderr.flush()
+
+
+def _log_access(
+    ip: str,
+    ep: str,
+    status: int,
+    stream: int,
+    *,
+    pt: int = 0,
+    cached: int = 0,
+    ct: int = 0,
+    rtok: int = 0,
+    fin: str = "",
+    ttft_ms: float | None = None,
+    t0: float = 0.0,
+    err: str = "",
+) -> None:
+    """Compact zero-PII 1-line access log for downstream latency/error/cache observability."""
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    tot_ms = (time.perf_counter() - t0) * 1000.0 if t0 else 0.0
+    parts = [f"[ktv-access] {ts} ip={ip} ep={ep} st={status} s={stream}"]
+    if pt or ct:
+        parts.append(f"pt={pt} cached={cached} ct={ct} rtok={rtok}")
+    if fin:
+        parts.append(f"fin={fin}")
+    if ttft_ms is not None:
+        parts.append(f"ttft={ttft_ms:.0f}ms")
+    parts.append(f"total={tot_ms:.0f}ms")
+    if err:
+        parts.append(f"err={err}")
+    sys.stdout.write(" ".join(parts) + "\n")
+    sys.stdout.flush()
+
+
 class ToolCallRecallCache:
     """Bounded O(1) LRU recalling exact emitted JSON key order / raw string per tool_call_id."""
 
@@ -808,6 +866,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _proxy_passthrough(self, method: str) -> None:
+        t0 = time.perf_counter()
         body = self._read_body() if method in ("POST", "PUT", "PATCH") else None
         fwd_headers = {}
         for k, v in self.headers.items():
@@ -819,9 +878,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             conn = self._backend_conn()
         except Exception as exc:
-            sys.stderr.write(f"[ktv-gateway] backend connect err: {redact_log(exc)}\n")
+            _log_backend_err("backend connect err", exc)
             self._send_json(503, {"error": {"message": "Inference backend unavailable", "type": "server_error"}})
             return
+        headers_sent = False
         try:
             conn.request(method, self.path, body=body, headers=fwd_headers)
             resp = conn.getresponse()
@@ -834,6 +894,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     self.send_header(k, v)
                 self.send_header("Connection", "close")
                 self.end_headers()
+                headers_sent = True
                 while True:
                     line = resp.readline()
                     if not line:
@@ -849,14 +910,16 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Connection", "close")
             self.end_headers()
+            headers_sent = True
             if method != "HEAD":
                 self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as exc:
-            sys.stderr.write(f"[ktv-gateway] passthrough err: {redact_log(exc)}\n")
-            try:
-                self._send_json(503, {"error": {"message": "Inference backend error", "type": "server_error"}})
-            except Exception:
-                pass
+            _log_backend_err("passthrough err", exc)
+            if not headers_sent:
+                self._send_json(502, {"error": {"message": "Inference backend error", "type": "server_error"}})
+            _log_access(self.client_address[0], urlsplit(self.path).path, 502, 0, t0=t0, err=type(exc).__name__)
         finally:
             conn.close()
 
@@ -924,18 +987,22 @@ class GatewayHandler(BaseHTTPRequestHandler):
             self._proxy_passthrough("POST")
 
     def _handle_openai_chat(self):
+        t0 = time.perf_counter()
+        cip = self.client_address[0]
         inc_stat("requests_openai")
         raw = self._read_body()
         try:
             payload = json.loads(raw)
         except Exception as exc:
             self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}", "type": "invalid_request_error"}})
+            _log_access(cip, "/v1/chat/completions", 400, 0, t0=t0, err="InvalidJSON")
             return
 
         if isinstance(payload.get("messages"), list):
             media_err = check_media_budget_openai(payload["messages"])
             if media_err:
                 self._send_json(413, {"error": {"message": media_err, "type": "invalid_request_error"}})
+                _log_access(cip, "/v1/chat/completions", 413, 0, t0=t0, err="MediaBudget")
                 return
             strip_system_billing_openai(payload["messages"])
             recall_tool_calls_openai(payload["messages"])
@@ -944,6 +1011,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         tc_err = validate_tool_choice_openai(payload)
         if tc_err:
             self._send_json(400, {"error": {"message": tc_err, "type": "invalid_request_error"}})
+            _log_access(cip, "/v1/chat/completions", 400, 0, t0=t0, err="InvalidToolChoice")
             return
         normalize_thinking_openai(payload)
 
@@ -956,9 +1024,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             conn = self._backend_conn()
         except Exception as exc:
-            sys.stderr.write(f"[ktv-gateway] openai backend err: {redact_log(exc)}\n")
+            _log_backend_err("openai backend err", exc)
             self._send_json(503, {"error": {"message": "Inference backend unavailable", "type": "server_error"}})
+            _log_access(cip, "/v1/chat/completions", 503, int(is_stream), t0=t0, err="BackendUnavailable")
             return
+        headers_sent = False
+        ttft_ms = None
+        pt = cached = ct = rtok = 0
+        fin = ""
         try:
             conn.request("POST", "/v1/chat/completions", body=out_body, headers=headers)
             resp = conn.getresponse()
@@ -967,7 +1040,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if resp.status == 200:
                     try:
                         obj = json.loads(data)
+                        usage = obj.get("usage") or {}
+                        pt = usage.get("prompt_tokens", 0)
+                        cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+                        ct = usage.get("completion_tokens", 0)
+                        rtok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
                         for ch in obj.get("choices") or []:
+                            if not fin and ch.get("finish_reason"):
+                                fin = str(ch["finish_reason"])
                             msg = ch.get("message") or {}
                             if isinstance(msg.get("content"), str):
                                 msg["content"] = sanitize_dsml(msg["content"])
@@ -984,11 +1064,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Connection", "close")
                 self.end_headers()
+                headers_sent = True
                 self.wfile.write(data)
+                _log_access(cip, "/v1/chat/completions", resp.status, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin, t0=t0)
                 return
 
             # Streaming SSE passthrough with cross-chunk zero-DSML guard + ToolCallRecallCache capture
             self._start_sse()
+            headers_sent = True
             tc_acc: dict[int, dict] = {}
             c_guard = DsmlStreamGuard()
             r_guard = DsmlStreamGuard()
@@ -1001,16 +1084,26 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if payload_bytes == b"[DONE]":
                         self._write_sse_raw(b"data: [DONE]\n\n")
                         break
+                    if ttft_ms is None and (b'"content":"' in payload_bytes or b'"reasoning_content":"' in payload_bytes or b'"tool_calls":' in payload_bytes):
+                        ttft_ms = (time.perf_counter() - t0) * 1000.0
                     need_parse = (
                         b"tool_calls" in payload_bytes
                         or b"DSML" in payload_bytes
                         or b"<" in payload_bytes
+                        or b'"usage":' in payload_bytes
+                        or b'"finish_reason":"' in payload_bytes
                         or bool(c_guard._buf)
                         or bool(r_guard._buf)
                     )
                     if need_parse:
                         try:
                             obj = json.loads(payload_bytes)
+                            if obj.get("usage"):
+                                u = obj["usage"]
+                                pt = u.get("prompt_tokens", pt)
+                                cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", cached)
+                                ct = u.get("completion_tokens", ct)
+                                rtok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", rtok)
                             modified = False
                             for ch in obj.get("choices") or []:
                                 delta = ch.get("delta") or {}
@@ -1025,6 +1118,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                         delta["reasoning_content"] = new_r
                                         modified = True
                                 if ch.get("finish_reason") is not None:
+                                    fin = str(ch["finish_reason"])
                                     rem_c = c_guard.flush()
                                     if rem_c:
                                         delta["content"] = (delta.get("content") or "") + rem_c
@@ -1052,6 +1146,14 @@ class GatewayHandler(BaseHTTPRequestHandler):
             for slot in tc_acc.values():
                 if slot["id"] and slot["name"]:
                     RECALL_CACHE.record(slot["id"], slot["name"], "".join(slot["args"]))
+            _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0)
+        except (BrokenPipeError, ConnectionResetError):
+            _log_access(cip, "/v1/chat/completions", 499, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin="client_abort", ttft_ms=ttft_ms, t0=t0)
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            _log_backend_err("openai backend io err", exc)
+            if not headers_sent:
+                self._send_json(502, {"error": {"message": f"Backend connection lost: {type(exc).__name__}", "type": "server_error"}})
+            _log_access(cip, "/v1/chat/completions", 502, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, ttft_ms=ttft_ms, t0=t0, err=type(exc).__name__)
         finally:
             conn.close()
 
@@ -1071,24 +1173,30 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"input_tokens": est})
 
     def _handle_anthropic_messages(self):
+        t0 = time.perf_counter()
+        cip = self.client_address[0]
         inc_stat("requests_anthropic")
         raw = self._read_body()
         try:
             req = json.loads(raw)
         except Exception as exc:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}})
+            _log_access(cip, "/v1/messages", 400, 0, t0=t0, err="InvalidJSON")
             return
         verr = validate_anthropic_request(req, require_max_tokens=True)
         if verr:
             self._send_json(verr[0], {"type": "error", "error": {"type": "invalid_request_error", "message": verr[1]}})
+            _log_access(cip, "/v1/messages", verr[0], 0, t0=t0, err="Validation")
             return
 
         req_model = req.get("model") or self.server.default_model
         oai_req = anthropic_to_openai(req, self.server.default_model)
-        apply_cross_turn_loop_guard(oai_req["messages"])
+        if len(oai_req["messages"]) >= 3:
+            apply_cross_turn_loop_guard(oai_req["messages"])
         tc_err = validate_tool_choice_openai(oai_req)
         if tc_err:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": tc_err}})
+            _log_access(cip, "/v1/messages", 400, 0, t0=t0, err="InvalidToolChoice")
             return
         # Always route backend model to KTV's served model name
         oai_req["model"] = self.server.default_model
@@ -1099,15 +1207,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
         try:
             conn = self._backend_conn()
         except Exception as exc:
-            sys.stderr.write(f"[ktv-gateway] anthropic backend err: {redact_log(exc)}\n")
+            _log_backend_err("anthropic backend err", exc)
             self._send_json(503, {"type": "error", "error": {"type": "api_error", "message": "Inference backend unavailable"}})
+            _log_access(cip, "/v1/messages", 503, int(is_stream), t0=t0, err="BackendUnavailable")
             return
+        headers_sent = False
+        ttft_ms = None
+        pt = cached = ct = rtok = 0
         try:
             conn.request("POST", "/v1/chat/completions", body=out_body, headers=headers)
             resp = conn.getresponse()
             if resp.status != 200:
                 err_txt = resp.read().decode("utf-8", errors="replace")
                 self._send_json(resp.status, {"type": "error", "error": {"type": "api_error", "message": err_txt}})
+                _log_access(cip, "/v1/messages", resp.status, int(is_stream), t0=t0, err="BackendHTTP")
                 return
 
             msg_id = f"msg_{uuid.uuid4().hex[:24]}"
@@ -1166,10 +1279,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     },
                 }
                 self._send_json(200, anth)
+                rtok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+                _log_access(cip, "/v1/messages", 200, 0, pt=ptok, cached=cached, ct=usage.get("completion_tokens", 0), rtok=rtok, fin=stop_reason_out, t0=t0)
                 return
 
             # Strict Anthropic SSE State Machine
             self._start_sse()
+            headers_sent = True
             self._write_anthropic_event("message_start", {
                 "type": "message_start",
                 "message": {
@@ -1232,6 +1348,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
                 r_tok = delta.get("reasoning_content") or delta.get("reasoning")
                 if r_tok:
+                    if ttft_ms is None:
+                        ttft_ms = (time.perf_counter() - t0) * 1000.0
                     r_tok = sanitize_dsml(r_tok)
                     if cur_kind != "thinking":
                         close_current_block()
@@ -1253,6 +1371,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
                 c_tok = delta.get("content")
                 if c_tok:
+                    if ttft_ms is None:
+                        ttft_ms = (time.perf_counter() - t0) * 1000.0
                     c_tok = sanitize_dsml(c_tok)
                     if c_tok:
                         if cur_kind != "text":
@@ -1309,16 +1429,27 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
             cached = (final_usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
             ptok = final_usage.get("prompt_tokens", 0)
+            ct = final_usage.get("completion_tokens", 0)
+            rtok = (final_usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+            sr_out = map_stop_reason(finish_reason, bool(tool_blocks))
             self._write_anthropic_event("message_delta", {
                 "type": "message_delta",
-                "delta": {"stop_reason": map_stop_reason(finish_reason, bool(tool_blocks)), "stop_sequence": None},
+                "delta": {"stop_reason": sr_out, "stop_sequence": None},
                 "usage": {
                     "input_tokens": max(0, ptok - cached),
                     "cache_read_input_tokens": cached,
-                    "output_tokens": final_usage.get("completion_tokens", 0),
+                    "output_tokens": ct,
                 },
             })
             self._write_anthropic_event("message_stop", {"type": "message_stop"})
+            _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0)
+        except (BrokenPipeError, ConnectionResetError):
+            _log_access(cip, "/v1/messages", 499, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin="client_abort", ttft_ms=ttft_ms, t0=t0)
+        except (http.client.HTTPException, OSError, TimeoutError) as exc:
+            _log_backend_err("anthropic backend io err", exc)
+            if not headers_sent:
+                self._send_json(502, {"type": "error", "error": {"type": "api_error", "message": f"Backend connection lost: {type(exc).__name__}"}})
+            _log_access(cip, "/v1/messages", 502, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, ttft_ms=ttft_ms, t0=t0, err=type(exc).__name__)
         finally:
             conn.close()
 

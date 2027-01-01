@@ -1783,10 +1783,12 @@ fn spawn_continuous_batch_engine(
                         job.prompt_ids.len()
                     };
 
-                    // KTV v2.2 PCIe-Optimal Sliced Mixed-Traffic Scheduler:
-                    // On offloaded MoE, slicing below 8K inflates PCIe sweeps; only slice giant prompts (>8192 uncached)
-                    // into 16K Giant turns so both Prefill efficiency AND streaming decode stay fast!
-                    if !active.is_empty() && uncached_now > 8192 {
+                    // KTV v2.2 + v9.9 Anti-Watchdog / Anti-HOL Chunked Prefill Scheduler:
+                    // - When active slots exist, slice >8K prompts so streaming decode stays responsive.
+                    // - Always slice >40K prompts (64K/128K/324K/1M) even when idle so heartbeat refreshes
+                    //   every 3-8s (0 false 90s watchdog trips!), prefilling_slots telemetry stays accurate,
+                    //   late-arriving short requests preempt within seconds, and client cancel rescues KV!
+                    if (!active.is_empty() && uncached_now > 8192) || uncached_now > 40960 {
                         let mut cache_keys: Vec<u64> = job.prompt_ids.iter().map(|&t| t as u64).collect();
                         for (start_idx, span) in &image_spans {
                             let end_idx = (*start_idx + span.span_len).min(cache_keys.len());
@@ -1957,6 +1959,12 @@ fn spawn_continuous_batch_engine(
                                         waiting.push_front(fj);
                                     } else { k += 1; }
                                 }
+                            } else if ps.job.prompt_ids.len() >= 192_000
+                                && ps.offset > ps.prefix_cached_tokens
+                                && (ps.offset & 0x1_FFFF) == 0
+                            {
+                                // KTV v9.9 CheckpointRadix parity on chunked >192K prefills (pin every 128K)
+                                rt.save_prefix_for_slot(ps.slot_id, &ps.cache_keys, ps.offset, ps.job.lora_scale);
                             }
                             prefilling.push_back(ps);
                         }
