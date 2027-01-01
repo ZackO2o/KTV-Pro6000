@@ -3140,7 +3140,11 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, Vec<String>, boo
                     }
                 }
                 offered.push(name.clone());
-                defs.push(format!("- {name}: {desc}\n  parameters: {schema}"));
+                defs.push(format!(
+                    "{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{schema}}}",
+                    json_escape(&name),
+                    json_escape(&desc)
+                ));
             }
             i = end;
         } else {
@@ -3199,7 +3203,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, Vec<String>, boo
         )
     } else {
         format!(
-            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.{choice_note}",
+            "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.{choice_note}",
             defs.join("\n")
         )
     };
@@ -3657,10 +3661,16 @@ fn find_structural_param_close(pv_start: &str) -> Option<(usize, usize)> {
     if let Some((f_st, f_kw_end)) = find_fused_dsml_param_tag(pv_start) {
         if normal_match.map_or(true, |(n_st, _)| f_st < n_st) {
             if let Some(gt) = pv_start[f_kw_end..].find('>') {
-                if find_dsml_close_tag(&pv_start[f_kw_end + gt + 1..], &["parameter"]).is_some() {
+                if find_dsml_close_tag(&pv_start[f_kw_end + gt + 1..], &["parameter", "invoke"]).is_some() {
                     return Some((f_st, f_st));
                 }
             }
+        }
+    }
+    if normal_match.is_none() {
+        // KTV v9.11: If model omitted `</｜DSML｜ parameter>` right before `</｜DSML｜ invoke>`, close cleanly at invoke end!
+        if let Some((inv_st, _)) = find_dsml_close_tag(pv_start, &["invoke"]) {
+            return Some((inv_st, inv_st));
         }
     }
     normal_match
@@ -3711,8 +3721,11 @@ fn find_scoped_dsml_calls_close(after_open: &str) -> Option<(usize, usize)> {
                     (None, Some((cst, cend))) => return Some((cur + cst, cur + cend)),
                     (Some((_, i_kw_end)), _) => {
                         let gt = tail[i_kw_end..].find('>')?;
+                        let self_closing = tail[i_kw_end..i_kw_end + gt].trim_end().ends_with('/');
                         cur += i_kw_end + gt + 1;
-                        scope = Scope::InInvoke;
+                        if !self_closing {
+                            scope = Scope::InInvoke;
+                        }
                     }
                     (None, None) => return None,
                 }
@@ -3962,8 +3975,30 @@ fn is_valid_json_value(s: &str) -> bool {
 /// - Validates extracted function names against `offered_tools` whitelist.
 #[cfg(target_os = "linux")]
 fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (String, Vec<(String, String)>) {
-    let is_offered = |nm: &str| -> bool {
-        offered_tools.is_empty() || offered_tools.iter().any(|o| o == nm)
+    extract_dsml_tool_calls_ex(text, offered_tools, false)
+}
+
+#[cfg(target_os = "linux")]
+fn extract_dsml_tool_calls_ex(
+    text: &str,
+    offered_tools: &[String],
+    allow_unclosed_outer_calls: bool,
+) -> (String, Vec<(String, String)>) {
+    let resolve_offered = |nm: &str| -> Option<String> {
+        if offered_tools.is_empty() {
+            return Some(nm.to_string());
+        }
+        if offered_tools.iter().any(|o| o == nm) {
+            return Some(nm.to_string());
+        }
+        // KTV v9.11: Normalize namespace-prefixed invokes (e.g. `functions::exec`, `default::exec`, `functions.exec`)
+        // when the base tool name matches an offered tool!
+        if let Some((_, base)) = nm.rsplit_once("::").or_else(|| nm.rsplit_once('.')) {
+            if offered_tools.iter().any(|o| o == base) {
+                return Some(base.to_string());
+            }
+        }
+        None
     };
     let mut calls: Vec<(String, String)> = Vec::new();
     let mut clean = String::with_capacity(text.len());
@@ -3973,24 +4008,38 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
     while let Some((st, after_open)) = find_dsml_open_tag(rest, &["function_calls", "calls"], true) {
         let prefix_txt = &rest[..st];
         let after = &rest[after_open..];
-        let Some((en, after_close)) = find_scoped_dsml_calls_close(after) else {
+        let (block, next_rest, raw_span) = if let Some((en, after_close)) = find_scoped_dsml_calls_close(after) {
+            (&after[..en], &after[after_close..], &rest[st..after_open + after_close])
+        } else if allow_unclosed_outer_calls {
+            // KTV v9.11: At clean EOS (`!hit_length`), if ONLY the outer `</｜DSML｜ calls>` was omitted,
+            // still parse strictly closed `<｜DSML｜ invoke>...</｜DSML｜ invoke>` calls (never salvaging unclosed invokes!).
+            (after, "", &rest[st..])
+        } else {
             // Unclosed / truncated DSML block (e.g., cut by max_tokens): NEVER salvage partial tool calls!
             clean.push_str(prefix_txt);
             rest = "";
             break;
         };
-        let block = &after[..en];
-        let next_rest = &after[after_close..];
-        let raw_span = &rest[st..after_open + after_close];
 
         let mut block_calls = Vec::new();
         let mut inv_cur = 0usize;
         while let Some((_, rel_inv_kw)) = find_dsml_open_tag(&block[inv_cur..], &["invoke"], false) {
             let abs_inv_kw = inv_cur + rel_inv_kw;
             let Some(gt) = block[abs_inv_kw..].find('>') else { break };
-            let attrs = &block[abs_inv_kw..abs_inv_kw + gt];
+            let raw_attrs = &block[abs_inv_kw..abs_inv_kw + gt];
+            let self_closing = raw_attrs.trim_end().ends_with('/');
+            let attrs = raw_attrs.trim_end().strip_suffix('/').unwrap_or(raw_attrs);
             let fn_name = extract_dsml_attr(attrs, "name").unwrap_or("").to_string();
             let mut p_cur = abs_inv_kw + gt + 1;
+            if self_closing {
+                if !fn_name.is_empty() {
+                    if let Some(resolved) = resolve_offered(&fn_name) {
+                        block_calls.push((resolved, "{}".to_string()));
+                    }
+                }
+                inv_cur = p_cur;
+                continue;
+            }
             let mut kv_pairs = Vec::new();
             let mut invoke_closed = false;
             let mut invoke_valid = true;
@@ -4044,8 +4093,10 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
                     }
                 }
             }
-            if invoke_closed && invoke_valid && !fn_name.is_empty() && is_offered(&fn_name) {
-                block_calls.push((fn_name, format!("{{{}}}", kv_pairs.join(","))));
+            if invoke_closed && invoke_valid && !fn_name.is_empty() {
+                if let Some(resolved) = resolve_offered(&fn_name) {
+                    block_calls.push((resolved, format!("{{{}}}", kv_pairs.join(","))));
+                }
             }
             inv_cur = p_cur;
             if !invoke_closed {
@@ -4134,8 +4185,12 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
                         }
                         p_cur += p_kw_end + pgt + 1 + after_pclose;
                     }
-                    if invoke_valid && !fn_name.is_empty() && is_offered(&fn_name) {
-                        calls.push((fn_name, format!("{{{}}}", kv_pairs.join(","))));
+                    if invoke_valid && !fn_name.is_empty() {
+                        if let Some(resolved) = resolve_offered(&fn_name) {
+                            calls.push((resolved, format!("{{{}}}", kv_pairs.join(","))));
+                        } else {
+                            clean_b.push_str(raw_span);
+                        }
                     } else {
                         clean_b.push_str(raw_span);
                     }
@@ -4170,9 +4225,9 @@ fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (Str
             let blk = after[..en].trim();
             let nr = &after[en + "</tool_call>".len()..];
             if let Some(name) = parse_top_str(blk, "name") {
-                if is_offered(&name) {
+                if let Some(resolved) = resolve_offered(&name) {
                     let args = find_top_level_value(blk, "arguments").unwrap_or("{}");
-                    calls.push((name, args.to_string()));
+                    calls.push((resolved, args.to_string()));
                 } else {
                     clean2.push_str(&r2[st..st + "<tool_call>".len() + en + "</tool_call>".len()]);
                 }
@@ -4434,11 +4489,17 @@ impl KtvStreamDeltaParser {
                     }
                 }
             }
-            if flush_all && self.stripped_no_tools_block && !self.emitted_any_content {
-                self.emitted_any_content = true;
-                out.push(StreamDelta::Content(
-                    "I cannot execute tools or commands in this session because no tools are attached.".to_string(),
-                ));
+            if flush_all && self.stripped_no_tools_block {
+                eprintln!(
+                    "[KTV-ToolDiag] kind=stripped_no_tools has_tools=false emitted_any={}",
+                    self.emitted_any_content
+                );
+                if !self.emitted_any_content {
+                    self.emitted_any_content = true;
+                    out.push(StreamDelta::Content(
+                        "I cannot execute tools or commands in this session because no tools are attached.".to_string(),
+                    ));
+                }
             }
             return;
         }
@@ -4489,13 +4550,16 @@ impl KtvStreamDeltaParser {
                     }
                     continue;
                 }
-                // KTV v5.2 + Wave 12K: Unclosed/truncated tool block -> NEVER salvage partial broken tool calls!
+                // KTV v5.2 + Wave 12K + v9.11: Unclosed/truncated tool block -> NEVER salvage partial broken tool calls,
+                // but at clean EOS (`!hit_length`) recover strictly closed `<｜DSML｜ invoke>...</｜DSML｜ invoke>` if only `</｜DSML｜ calls>` was omitted!
                 if flush_all || self.tool_buf.len() >= 131_072 {
                     self.truncated_tool_block = true;
                     let blk = std::mem::take(&mut self.tool_buf);
+                    let mut recovered_n = 0usize;
                     if !hit_length && !blk.is_empty() {
-                        // EOS/cap without max_tokens truncation: try strict parse (will only emit fully closed calls!)
-                        let (rem, calls) = extract_dsml_tool_calls_checked(&blk, &self.offered_tools);
+                        // EOS/cap without max_tokens truncation: try strict parse (recovers only fully closed invokes!)
+                        let (rem, calls) = extract_dsml_tool_calls_ex(&blk, &self.offered_tools, true);
+                        recovered_n = calls.len();
                         if !calls.is_empty() {
                             if !rem.is_empty() { out.push(StreamDelta::Content(rem)); }
                             for (name, arguments) in calls {
@@ -4506,6 +4570,15 @@ impl KtvStreamDeltaParser {
                         } else if !rem.is_empty() {
                             out.push(StreamDelta::Content(rem));
                         }
+                    }
+                    if recovered_n == 0 && !blk.is_empty() {
+                        let head: String = blk.chars().take(80).collect();
+                        let tail_chars: Vec<char> = blk.chars().collect();
+                        let tail: String = tail_chars[tail_chars.len().saturating_sub(80)..].iter().collect();
+                        eprintln!(
+                            "[KTV-ToolDiag] kind=dropped_tool_buf has_tools=true hit_len={} bytes={} tag={} head={:?} tail={:?}",
+                            hit_length, blk.len(), self.tool_end_tag, head, tail
+                        );
                     }
                     self.in_tool_block = false;
                     self.tool_end_tag = "";
@@ -5018,7 +5091,7 @@ fn parse_chat_request(body: &str) -> ChatReq {
         allow_literal_dsml_text: false,
         offered_tools: Vec::new(),
         bad_request: None,
-        max_tokens: 256,
+        max_tokens: 8192,
         temperature: 0.6,
         top_p: 0.95,
         presence_penalty: 0.0,
@@ -6313,7 +6386,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     let reasoning_json = rz_opt.map(|r| format!(",\"reasoning_content\":\"{}\"", json_escape(&r))).unwrap_or_default();
                     let hit_length = !rep.stopped_by_eos && !hit_stop;
                     let (final_content, tool_calls_json, fin) = if has_tools {
-                        let (rem_txt, tcs) = extract_dsml_tool_calls_checked(raw_content, &offered_tools);
+                        let (rem_txt, tcs) = extract_dsml_tool_calls_ex(raw_content, &offered_tools, !hit_length);
                         if !tcs.is_empty() {
                             let tc_items: Vec<String> = tcs.iter().enumerate().map(|(ti, (name, args))| {
                                 format!(
@@ -7513,5 +7586,54 @@ mod wave12k_dsml_tests {
         let (_, qcalls) = extract_dsml_tool_calls_checked(quoted, &offered);
         assert_eq!(qcalls.len(), 1);
         assert!(qcalls[0].1.contains(r#"Example: <｜DSML｜ parameter name=\"x\">1</｜DSML｜ parameter>"#));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_dsml_missing_outer_close_and_self_closing_invoke() {
+        let offered = vec!["exec".to_string(), "get_status".to_string()];
+        // 1. Clean EOS with complete closed invoke but omitted outer `</｜DSML｜ calls>`
+        let no_outer_close = concat!(
+            "Checking host now.\n",
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"exec\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">uname -a</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>"
+        );
+        let (clean_eos, calls_eos) = extract_dsml_tool_calls_ex(no_outer_close, &offered, true);
+        assert_eq!(clean_eos, "Checking host now.");
+        assert_eq!(calls_eos.len(), 1);
+        assert_eq!(calls_eos[0].0, "exec");
+        assert_eq!(calls_eos[0].1, r#"{"command":"uname -a"}"#);
+        // Truncated (hit_length=true -> allow_unclosed_outer_calls=false) still fails closed!
+        let (_, calls_trunc) = extract_dsml_tool_calls_ex(no_outer_close, &offered, false);
+        assert!(calls_trunc.is_empty());
+        // 2. Omitted `</｜DSML｜ parameter>` right before `</｜DSML｜ invoke>` + self-closing zero-arg invoke
+        let edge = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"exec\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">ls -la\n",
+            "</｜DSML｜ invoke>\n",
+            "<｜DSML｜ invoke name=\"get_status\"/>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (_, edge_calls) = extract_dsml_tool_calls_checked(edge, &offered);
+        assert_eq!(edge_calls.len(), 2);
+        assert_eq!(edge_calls[0].0, "exec");
+        assert_eq!(edge_calls[0].1, r#"{"command":"ls -la\n"}"#);
+        assert_eq!(edge_calls[1].0, "get_status");
+        assert_eq!(edge_calls[1].1, "{}");
+        // 3. Namespace-prefixed invoke (`functions::exec`) resolves cleanly to offered `exec`
+        let ns_call = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ invoke name=\"functions::exec\">\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">id</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (_, ns_calls) = extract_dsml_tool_calls_checked(ns_call, &offered);
+        assert_eq!(ns_calls.len(), 1);
+        assert_eq!(ns_calls[0].0, "exec");
+        assert_eq!(ns_calls[0].1, r#"{"command":"id"}"#);
     }
 }

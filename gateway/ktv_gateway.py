@@ -111,6 +111,7 @@ def _log_access(
     ttft_ms: float | None = None,
     t0: float = 0.0,
     err: str = "",
+    extra: str = "",
 ) -> None:
     """Compact zero-PII 1-line access log for downstream latency/error/cache observability."""
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -120,6 +121,8 @@ def _log_access(
         parts.append(f"pt={pt} cached={cached} ct={ct} rtok={rtok}")
     if fin:
         parts.append(f"fin={fin}")
+    if extra:
+        parts.append(extra)
     if ttft_ms is not None:
         parts.append(f"ttft={ttft_ms:.0f}ms")
     parts.append(f"total={tot_ms:.0f}ms")
@@ -298,6 +301,12 @@ def recall_tool_calls_openai(messages: list) -> None:
 
 def normalize_thinking_openai(payload: dict) -> None:
     changed = False
+    eb = payload.get("extra_body")
+    if isinstance(eb, dict):
+        for k in ("thinking", "enable_thinking", "thinking_mode", "reasoning_effort", "max_thinking_tokens", "thinking_budget", "chat_template_kwargs"):
+            if k in eb and k not in payload:
+                payload[k] = eb[k]
+                changed = True
     ctk = payload.get("chat_template_kwargs")
     if isinstance(ctk, dict):
         for key in ("thinking", "enable_thinking"):
@@ -341,8 +350,11 @@ def normalize_thinking_openai(payload: dict) -> None:
             num_val = int(re_val)
         elif isinstance(re_val, str):
             low = re_val.strip().lower()
-            if low in ("none", "off", "disabled", "0"):
+            if low in ("none", "off", "disabled", "0", "false"):
                 payload["reasoning_effort"] = "none"
+                changed = True
+            elif low in ("on", "true", "enabled", "auto", "default"):
+                payload["reasoning_effort"] = "high"
                 changed = True
             elif low.isdigit():
                 num_val = int(low)
@@ -901,6 +913,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     if not line:
                         break
                     self._write_sse_raw(line)
+                if method == "POST":
+                    _log_access(self.client_address[0], urlsplit(self.path).path, resp.status, 1, t0=t0, extra="passthrough=1")
                 return
             data = resp.read()
             self.send_response(resp.status)
@@ -914,6 +928,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             headers_sent = True
             if method != "HEAD":
                 self.wfile.write(data)
+            if method == "POST":
+                _log_access(self.client_address[0], urlsplit(self.path).path, resp.status, 0, t0=t0, extra="passthrough=1")
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as exc:
@@ -1016,6 +1032,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             return
         normalize_thinking_openai(payload)
 
+        ntools = len(payload.get("tools") or []) if isinstance(payload.get("tools"), list) else 0
+        th_tag = str(payload.get("reasoning_effort", "unset"))
         is_stream = bool(payload.get("stream", False))
         out_body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "Content-Length": str(len(out_body))}
@@ -1038,6 +1056,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             resp = conn.getresponse()
             if resp.status != 200 or not is_stream:
                 data = resp.read()
+                ns_tc = 0
+                ns_cc = 0
+                ns_rc = 0
+                ns_sc = ""
                 if resp.status == 200:
                     try:
                         obj = json.loads(data)
@@ -1046,15 +1068,20 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
                         ct = usage.get("completion_tokens", 0)
                         rtok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+                        if isinstance(obj.get("ktv_stats"), dict) and obj["ktv_stats"].get("stop_cause"):
+                            ns_sc = str(obj["ktv_stats"]["stop_cause"])
                         for ch in obj.get("choices") or []:
                             if not fin and ch.get("finish_reason"):
                                 fin = str(ch["finish_reason"])
                             msg = ch.get("message") or {}
                             if isinstance(msg.get("content"), str):
                                 msg["content"] = sanitize_dsml(msg["content"])
+                                ns_cc += len(msg["content"])
                             if isinstance(msg.get("reasoning_content"), str):
                                 msg["reasoning_content"] = sanitize_dsml(msg["reasoning_content"])
+                                ns_rc += len(msg["reasoning_content"])
                             for tc in msg.get("tool_calls") or []:
+                                ns_tc += 1
                                 fn = tc.get("function") or {}
                                 RECALL_CACHE.record(tc.get("id", ""), fn.get("name", ""), fn.get("arguments", ""))
                         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1067,7 +1094,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 headers_sent = True
                 self.wfile.write(data)
-                _log_access(cip, "/v1/chat/completions", resp.status, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin, t0=t0)
+                diag = f"ntools={ntools} th={th_tag} tc={ns_tc} cc={ns_cc} rc={ns_rc}" + (f" sc={ns_sc}" if ns_sc else "")
+                _log_access(cip, "/v1/chat/completions", resp.status, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin, t0=t0, extra=diag)
                 return
 
             # Streaming SSE passthrough with cross-chunk zero-DSML guard + ToolCallRecallCache capture
@@ -1076,6 +1104,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
             tc_acc: dict[int, dict] = {}
             c_guard = DsmlStreamGuard()
             r_guard = DsmlStreamGuard()
+            cc_len = 0
+            rc_len = 0
+            has_think_tag = 0
+            sc_val = ""
             while True:
                 line = resp.readline()
                 if not line:
@@ -1093,6 +1125,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         or b"<" in payload_bytes
                         or b'"usage":' in payload_bytes
                         or b'"finish_reason":"' in payload_bytes
+                        or b'"content":"' in payload_bytes
+                        or b'"reasoning_content":"' in payload_bytes
                         or bool(c_guard._buf)
                         or bool(r_guard._buf)
                     )
@@ -1105,6 +1139,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                 cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", cached)
                                 ct = u.get("completion_tokens", ct)
                                 rtok = (u.get("completion_tokens_details") or {}).get("reasoning_tokens", rtok)
+                            if isinstance(obj.get("ktv_stats"), dict) and obj["ktv_stats"].get("stop_cause"):
+                                sc_val = str(obj["ktv_stats"]["stop_cause"])
                             modified = False
                             for ch in obj.get("choices") or []:
                                 delta = ch.get("delta") or {}
@@ -1113,20 +1149,28 @@ class GatewayHandler(BaseHTTPRequestHandler):
                                     if new_c != delta["content"]:
                                         delta["content"] = new_c
                                         modified = True
+                                    if new_c:
+                                        cc_len += len(new_c)
+                                        if "<think>" in new_c or "</think>" in new_c:
+                                            has_think_tag = 1
                                 if isinstance(delta.get("reasoning_content"), str):
                                     new_r = r_guard.feed(delta["reasoning_content"])
                                     if new_r != delta["reasoning_content"]:
                                         delta["reasoning_content"] = new_r
                                         modified = True
+                                    if new_r:
+                                        rc_len += len(new_r)
                                 if ch.get("finish_reason") is not None:
                                     fin = str(ch["finish_reason"])
                                     rem_c = c_guard.flush()
                                     if rem_c:
                                         delta["content"] = (delta.get("content") or "") + rem_c
+                                        cc_len += len(rem_c)
                                         modified = True
                                     rem_r = r_guard.flush()
                                     if rem_r:
                                         delta["reasoning_content"] = (delta.get("reasoning_content") or "") + rem_r
+                                        rc_len += len(rem_r)
                                         modified = True
                                 for tc in delta.get("tool_calls") or []:
                                     idx = tc.get("index", 0)
@@ -1147,7 +1191,12 @@ class GatewayHandler(BaseHTTPRequestHandler):
             for slot in tc_acc.values():
                 if slot["id"] and slot["name"]:
                     RECALL_CACHE.record(slot["id"], slot["name"], "".join(slot["args"]))
-            _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0)
+            diag = f"ntools={ntools} th={th_tag} tc={len(tc_acc)} cc={cc_len} rc={rc_len}"
+            if sc_val:
+                diag += f" sc={sc_val}"
+            if has_think_tag:
+                diag += " ttag=1"
+            _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0, extra=diag)
         except (BrokenPipeError, ConnectionResetError):
             _log_access(cip, "/v1/chat/completions", 499, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin="client_abort", ttft_ms=ttft_ms, t0=t0)
         except (http.client.HTTPException, OSError, TimeoutError) as exc:
