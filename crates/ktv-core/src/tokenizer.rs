@@ -31,8 +31,9 @@ struct MsgTokenCache {
 }
 
 impl MsgTokenCache {
-    const MAX_ENTRIES: usize = 512;
-    const MAX_BYTES: usize = 32 * 1024 * 1024;
+    // KTV v9.30: 8192 entries / 128 MiB prevents FIFO cache thrashing on 1,500+ message 888K-1M agentic sessions!
+    const MAX_ENTRIES: usize = 8192;
+    const MAX_BYTES: usize = 128 * 1024 * 1024;
 
     fn new() -> Self {
         Self {

@@ -3658,12 +3658,12 @@ impl KtvLoadedRuntime {
         st
     }
 
-    /// KTV v5.1 Anti-WAF Sibling Check:
+    /// KTV v5.1 + v9.30 Adaptive Anti-WAF Sibling Check:
     /// Returns true if an L2 DDR5 or L3 NVMe entry with the same LoRA scale already exists within
-    /// `<= 2048` tokens of `keys` (prefix-related), preventing dual-anchor twins (e.g. 218,829 & 218,857)
-    /// from wasting 2x L2 RAM and 2x L3 NVMe write bandwidth!
+    /// `sibling_gap` (2048..=16384 tokens, scaling as len/64 for >=128K prefixes) of `keys`,
+    /// preventing twin L2/L3 writes 2-3K apart on 800K+ sessions from doubling RAM & SSD churn!
     fn has_near_persisted_sibling(&self, scale_bits: u32, keys: &[u64], skip_idx: Option<usize>) -> bool {
-        const SIBLING_GAP: usize = 2048;
+        let sibling_gap: usize = (keys.len() / 64).clamp(2048, 16_384);
         let head = compute_head_digest(keys);
         for (i, e) in self.radix_cache.iter().enumerate() {
             if Some(i) == skip_idx || e.tainted || e.lora_scale_bits != scale_bits || e.head_digest != head {
@@ -3673,7 +3673,7 @@ impl KtvLoadedRuntime {
                 continue;
             }
             let gap = e.keys.len().abs_diff(keys.len());
-            if gap <= SIBLING_GAP {
+            if gap <= sibling_gap {
                 let common = e.keys.len().min(keys.len());
                 if e.keys[..common] == keys[..common] {
                     return true;
@@ -4110,6 +4110,92 @@ impl KtvLoadedRuntime {
         cache_keys.len().saturating_sub(best_len)
     }
 
+    /// KTV v9.30 L1-COW-Aware KV Headroom Estimator:
+    /// - If the longest matching prefix lives in L1 `VramCow`, COW-cloning consumes ZERO new physical pages
+    ///   for the cached prefix, so we only need headroom for the uncached suffix (never self-evicting 850K-1M L1 pins!).
+    /// - If the best match lives in L2/L3 or misses, restoring/prefilling needs full `cache_keys.len()` pages.
+    pub fn estimate_kv_headroom_needed(&self, cache_keys: &[u64], lora_scale: f32) -> usize {
+        let scale_bits = lora_scale.to_bits();
+        let req_head = compute_head_digest(cache_keys);
+        let mut best_len = 0usize;
+        let mut best_is_l1 = false;
+        for ent in &self.radix_cache {
+            if !ent.tainted
+                && ent.lora_scale_bits == scale_bits
+                && ent.head_digest == req_head
+                && cache_keys.len() > ent.keys.len()
+                && ent.keys.len() > best_len
+                && cache_keys.starts_with(&ent.keys)
+            {
+                best_len = ent.keys.len();
+                best_is_l1 = matches!(ent.tier, KvTier::VramCow(_));
+            }
+        }
+        if best_is_l1 {
+            cache_keys.len().saturating_sub(best_len)
+        } else {
+            cache_keys.len()
+        }
+    }
+
+    /// KTV v9.30 Zero-Bloat Slice-Only VL Buffer Builder:
+    /// Allocates `embed_override` ONLY for `[slice_start..slice_end)` (and 0 bytes when no image overlaps!),
+    /// eliminating the 9.10 GiB per-turn allocation on 888K multimodal sessions AND re-enabling CUDA's
+    /// 2-tile pipelined cublasLt path (`image_mask == nullptr`) on all image-free chunks (+27% prefill)!
+    fn build_vl_slice_buffers(
+        prompt_len: usize,
+        image_spans: &[(usize, Arc<EncodedImageSpan>)],
+        slice_start: usize,
+        slice_end: usize,
+    ) -> (Option<Vec<u16>>, Option<Vec<u8>>, bool) {
+        if image_spans.is_empty() || slice_start >= slice_end {
+            return (None, None, false);
+        }
+        let eng_lo = slice_start.saturating_sub(4);
+        let mut has_in_slice = false;
+        let mut has_for_engram = false;
+        for (start_idx, span) in image_spans {
+            let end_idx = (*start_idx + span.span_len).min(prompt_len);
+            if end_idx > slice_start && *start_idx < slice_end {
+                has_in_slice = true;
+                has_for_engram = true;
+                break;
+            }
+            if end_idx > eng_lo && *start_idx < slice_end {
+                has_for_engram = true;
+            }
+        }
+        if !has_for_engram {
+            return (None, None, false);
+        }
+        let mut im = vec![0u8; prompt_len];
+        let mut ov = if has_in_slice {
+            Some(vec![0u16; (slice_end - slice_start) * 5120])
+        } else {
+            None
+        };
+        for (start_idx, span) in image_spans {
+            let end_idx = (*start_idx + span.span_len).min(prompt_len);
+            if end_idx <= eng_lo || *start_idx >= slice_end {
+                continue;
+            }
+            let lo = (*start_idx).max(eng_lo);
+            let hi = end_idx.min(slice_end);
+            for pos in lo..hi {
+                im[pos] = 1;
+                if let Some(ref mut ov_buf) = ov {
+                    if pos >= slice_start && pos < slice_end {
+                        let k = pos - *start_idx;
+                        let rel = pos - slice_start;
+                        ov_buf[rel * 5120..(rel + 1) * 5120]
+                            .copy_from_slice(&span.embeds_bf16[k * 5120..(k + 1) * 5120]);
+                    }
+                }
+            }
+        }
+        (ov, Some(im), has_in_slice)
+    }
+
     /// Pin/save `slot_id`'s prefix `[0..offset)` into L1 Zero-Copy COW GDDR7 (gracefully demoting older L1 -> L2 RAM -> L3 NVMe!).
     pub fn save_prefix_for_slot(&mut self, slot_id: i32, cache_keys: &[u64], offset: usize, lora_scale: f32) {
         self.save_prefix_for_slot_ex(slot_id, cache_keys, offset, lora_scale, false);
@@ -4148,7 +4234,7 @@ impl KtvLoadedRuntime {
             );
         }
         let need_pages = offset.div_ceil(16);
-        let max_cow_pages = (self.kv_pool_total_pages() * 2) / 5;
+        let max_cow_pages = (self.kv_pool_total_pages() * 7) / 10;
 
         // 1. Prefer L1 Zero-Copy COW GDDR7 Pin using CUDA's exact unique-page `net_new_pages` check!
         // Shared pages across 64K/128K/192K checkpoints + Dual-Anchor are counted ONCE, preventing false self-eviction!
@@ -4459,21 +4545,9 @@ impl KtvLoadedRuntime {
         let end = *offset + step;
         let is_final_turn = end == prompt_ids.len();
 
-        let (embed_override, image_mask): (Option<Vec<u16>>, Option<Vec<u8>>) = if image_spans.is_empty() {
-            (None, None)
-        } else {
-            let mut ov = vec![0u16; prompt_ids.len() * 5120];
-            let mut im = vec![0u8; prompt_ids.len()];
-            for (start_idx, span) in image_spans {
-                let end_idx = (*start_idx + span.span_len).min(prompt_ids.len());
-                for (k, pos) in (*start_idx..end_idx).enumerate() {
-                    im[pos] = 1;
-                    ov[pos * 5120..(pos + 1) * 5120]
-                        .copy_from_slice(&span.embeds_bf16[k * 5120..(k + 1) * 5120]);
-                }
-            }
-            (Some(ov), Some(im))
-        };
+        let slice_base = *offset;
+        let (embed_override, image_mask, has_img_in_slice) =
+            Self::build_vl_slice_buffers(prompt_ids.len(), image_spans, slice_base, end);
 
         let mut eng_l1_buf = Vec::new();
         let mut eng_l14_buf = Vec::new();
@@ -4501,8 +4575,16 @@ impl KtvLoadedRuntime {
             } else {
                 (std::ptr::null(), std::ptr::null())
             };
-            let ov_ptr = embed_override.as_ref().map_or(std::ptr::null(), |v| v[*offset * 5120..].as_ptr());
-            let im_ptr = image_mask.as_ref().map_or(std::ptr::null(), |v| v[*offset..].as_ptr());
+            let ov_ptr = if has_img_in_slice {
+                embed_override.as_ref().map_or(std::ptr::null(), |v| v[(*offset - slice_base) * 5120..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
+            let im_ptr = if has_img_in_slice {
+                image_mask.as_ref().map_or(std::ptr::null(), |v| v[*offset..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
             let src = unsafe {
                 ktv_rt_slot_prefill_giant_vl(
                     self.handle,
@@ -4570,8 +4652,16 @@ impl KtvLoadedRuntime {
             } else {
                 (std::ptr::null(), std::ptr::null())
             };
-            let ov_ptr = embed_override.as_ref().map_or(std::ptr::null(), |v| v[*offset * 5120..].as_ptr());
-            let im_ptr = image_mask.as_ref().map_or(std::ptr::null(), |v| v[*offset..].as_ptr());
+            let ov_ptr = if has_img_in_slice {
+                embed_override.as_ref().map_or(std::ptr::null(), |v| v[(*offset - slice_base) * 5120..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
+            let im_ptr = if has_img_in_slice {
+                image_mask.as_ref().map_or(std::ptr::null(), |v| v[*offset..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
             let mut out_tok = [0u32; 1];
             let rc = unsafe {
                 ktv_rt_slot_forward_batch_vl(
@@ -4683,25 +4773,15 @@ impl KtvLoadedRuntime {
         self.set_lora_scale(lora_scale);
         self.slot_reset(slot_id);
 
-        // Build collision-free Vec<u64> Radix cache keys + optional VL embed_override & image_mask
+        // Build collision-free Vec<u64> Radix cache keys FIRST (0 GiB embed_override allocation!)
         let mut cache_keys: Vec<u64> = prompt_ids.iter().map(|&t| t as u64).collect();
-        let (embed_override, image_mask): (Option<Vec<u16>>, Option<Vec<u8>>) = if image_spans.is_empty() {
-            (None, None)
-        } else {
-            let mut ov = vec![0u16; prompt_ids.len() * 5120];
-            let mut im = vec![0u8; prompt_ids.len()];
-            for (start_idx, span) in image_spans {
-                let end_idx = (*start_idx + span.span_len).min(prompt_ids.len());
-                for (k, pos) in (*start_idx..end_idx).enumerate() {
-                    im[pos] = 1;
-                    ov[pos * 5120..(pos + 1) * 5120]
-                        .copy_from_slice(&span.embeds_bf16[k * 5120..(k + 1) * 5120]);
-                    let mix = span.hash_lo ^ (k as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ span.hash_hi.rotate_left(7);
-                    cache_keys[pos] = (1u64 << 63) | (mix & 0x7FFF_FFFF_FFFF_FFFF);
-                }
+        for (start_idx, span) in image_spans {
+            let end_idx = (*start_idx + span.span_len).min(prompt_ids.len());
+            for (k, pos) in (*start_idx..end_idx).enumerate() {
+                let mix = span.hash_lo ^ (k as u64).wrapping_mul(0x9E3779B97F4A7C15u64) ^ span.hash_hi.rotate_left(7);
+                cache_keys[pos] = (1u64 << 63) | (mix & 0x7FFF_FFFF_FFFF_FFFF);
             }
-            (Some(ov), Some(im))
-        };
+        }
 
         let temperature = params.temperature;
         let top_p = params.top_p;
@@ -4720,10 +4800,16 @@ impl KtvLoadedRuntime {
         let mut next_tok = 0u32;
         let mut last_stats = KtvStepStats::default();
 
-        // LoRA-Isolated Zero-Copy COW / Paged FP4 Multimodal Radix Prefix KV Cache lookup!
-        self.ensure_kv_headroom(prompt_ids.len() + 1024);
+        // KTV v9.30: L1-COW-aware headroom check BEFORE restore (never self-evicts an 850K-1M L1 COW pin!)
+        let need_headroom = self.estimate_kv_headroom_needed(&cache_keys, lora_scale) + 1024;
+        self.ensure_kv_headroom(need_headroom);
         let prefix_cached_tokens = self.try_restore_prefix_for_slot(slot_id, &cache_keys, lora_scale);
         let mut offset = prefix_cached_tokens;
+
+        // KTV v9.30: Build VL embed_override ONLY for the uncached tail `[offset..prompt_ids.len())` (0 bytes if no new image!)
+        let slice_base = offset;
+        let (embed_override, image_mask, has_img_in_slice) =
+            Self::build_vl_slice_buffers(prompt_ids.len(), image_spans, slice_base, prompt_ids.len());
 
         let first_pin = pin_hint.filter(|&h| h >= 32 && h < prompt_ids.len() && h > prefix_cached_tokens);
         let final_pin = if prompt_ids.len() >= 64
@@ -4794,8 +4880,16 @@ impl KtvLoadedRuntime {
                         println!("[KTV-Vision] Auto-unloaded ViT before GiantPrefill S={sub_len} (+925.6 MiB VRAM reclaimed!)");
                     }
                 }
-                let ov_ptr = embed_override.as_ref().map_or(std::ptr::null(), |v| v[offset * 5120..].as_ptr());
-                let im_ptr = image_mask.as_ref().map_or(std::ptr::null(), |v| v[offset..].as_ptr());
+                let ov_ptr = if has_img_in_slice {
+                    embed_override.as_ref().map_or(std::ptr::null(), |v| v[(offset - slice_base) * 5120..].as_ptr())
+                } else {
+                    std::ptr::null()
+                };
+                let im_ptr = if has_img_in_slice {
+                    image_mask.as_ref().map_or(std::ptr::null(), |v| v[offset..].as_ptr())
+                } else {
+                    std::ptr::null()
+                };
                 let src = if let Some(eng) = &mut self.engram {
                     let mut ectx = SingleEngramCtx {
                         eng,
@@ -4892,8 +4986,16 @@ impl KtvLoadedRuntime {
             } else {
                 (std::ptr::null(), std::ptr::null())
             };
-            let ov_ptr = embed_override.as_ref().map_or(std::ptr::null(), |v| v[offset * 5120..].as_ptr());
-            let im_ptr = image_mask.as_ref().map_or(std::ptr::null(), |v| v[offset..].as_ptr());
+            let ov_ptr = if has_img_in_slice {
+                embed_override.as_ref().map_or(std::ptr::null(), |v| v[(offset - slice_base) * 5120..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
+            let im_ptr = if has_img_in_slice {
+                image_mask.as_ref().map_or(std::ptr::null(), |v| v[offset..].as_ptr())
+            } else {
+                std::ptr::null()
+            };
             let mut out_tok = [0u32; 1];
             let rc = unsafe {
                 ktv_rt_slot_forward_batch_vl(

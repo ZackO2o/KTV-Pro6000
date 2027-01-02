@@ -18,6 +18,7 @@ Zero external dependencies (Python 3 stdlib only, TCP_NODELAY, <0.3 ms proxy ove
 import argparse
 import collections
 import difflib
+import gzip
 import hashlib
 import http.client
 import json
@@ -642,8 +643,14 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 and bool(TIME_PAYLOAD_RE.search(tr))
             )
             is_loop_warn = (
-                len(tr) <= 2048
-                and (tr.startswith("You are repeating the exact same tool call") or tr.startswith("You have repeated the exact same tool call"))
+                len(tr) <= 4096
+                and (
+                    tr.startswith("You are repeating the exact same tool call")
+                    or tr.startswith("You have repeated the exact same tool call")
+                    or "the repeated calls are not making progress" in trl
+                    or "do not call this tool with these exact arguments again" in trl
+                    or "repeat-tool-reminder" in trl
+                )
                 and ("?" not in tr and "？" not in tr)
             )
             if is_empty or is_auto_wrapper or is_auto_time or is_loop_warn:
@@ -765,10 +772,13 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                     break
 
     # Independent verbatim/near-verbatim assistant prose parroting catcher (including cross-tool prose parroting
-    # and early Turn-2 exact prose+tool double-repeat pivot!)
+    # and early Turn-2 exact prose+tool double-repeat pivot!):
+    # KTV v9.30: Escalate 3 consecutive 100% IDENTICAL prose + 100% IDENTICAL tool call & args (`same_tail_n >= 3`)
+    # directly to HARD circuit-breaker (stops dead verbatim loops in 2 calls instead of 7!), while cross-tool prose
+    # parroting stays SOFT at n=3 and HARD at n=4.
     prose_triggered = False
     if same_prose_n >= 3:
-        prose_hard = same_prose_n >= 4
+        prose_hard = same_prose_n >= 4 or (same_tail_n >= 3 and stag_n >= 2)
         if not detected_p or (prose_hard and not hard_break):
             detected_p = 1
             hard_break = hard_break or prose_hard
@@ -1172,14 +1182,25 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     raise ValueError("Payload exceeds 64 MiB limit")
                 chunks.append(self.rfile.read(size))
                 self.rfile.readline()
-            return b"".join(chunks)
-        try:
-            cl = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
-            cl = 0
-        if cl > max_bytes:
-            raise ValueError("Payload exceeds 64 MiB limit")
-        return self.rfile.read(cl) if cl > 0 else b""
+            raw = b"".join(chunks)
+        else:
+            try:
+                cl = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                cl = 0
+            if cl > max_bytes:
+                raise ValueError("Payload exceeds 64 MiB limit")
+            raw = self.rfile.read(cl) if cl > 0 else b""
+        # KTV v9.30: Transparent bounded Content-Encoding: gzip decompression (cuts WAN/frpc multi-image upload 3-5x!)
+        ce = (self.headers.get("Content-Encoding") or "").lower()
+        if "gzip" in ce and raw:
+            import io as _io
+            with gzip.GzipFile(fileobj=_io.BytesIO(raw)) as gz:
+                dec = gz.read(max_bytes + 1)
+            if len(dec) > max_bytes:
+                raise ValueError("Decompressed payload exceeds 64 MiB limit")
+            return dec
+        return raw
 
     def _send_json(self, code: int, obj: dict) -> None:
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1342,10 +1363,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
             _log_access(self.client_address[0], path, 413, 0, err="PayloadTooLarge")
 
     def _handle_openai_chat(self):
-        t0 = time.perf_counter()
+        t_rx0 = time.perf_counter()
         cip = self.client_address[0]
         inc_stat("requests_openai")
         raw = self._read_body()
+        t0 = time.perf_counter()
+        rx_ms = (t0 - t_rx0) * 1000.0
+        rx_tag = f"rx={rx_ms:.0f}ms kb={len(raw)//1024}" if (rx_ms >= 50.0 or len(raw) >= 262144) else ""
         try:
             payload = json.loads(raw)
         except Exception as exc:
@@ -1556,6 +1580,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 diag += f" dsml={dsml_delta}"
             if lg_tag:
                 diag += f" {lg_tag}"
+            if rx_tag:
+                diag += f" {rx_tag}"
             if has_think_tag:
                 diag += " ttag=1"
             _log_access(cip, "/v1/chat/completions", 200, 1, pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin or "eof", ttft_ms=ttft_ms, t0=t0, extra=diag)
@@ -1585,10 +1611,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._send_json(200, {"input_tokens": est})
 
     def _handle_anthropic_messages(self):
-        t0 = time.perf_counter()
+        t_rx0 = time.perf_counter()
         cip = self.client_address[0]
         inc_stat("requests_anthropic")
         raw = self._read_body()
+        t0 = time.perf_counter()
+        rx_ms = (t0 - t_rx0) * 1000.0
+        rx_tag = f"rx={rx_ms:.0f}ms kb={len(raw)//1024}" if (rx_ms >= 50.0 or len(raw) >= 262144) else ""
         try:
             req = json.loads(raw)
         except Exception as exc:
@@ -1877,7 +1906,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "usage": delta_usage,
             })
             self._write_anthropic_event("message_stop", {"type": "message_stop"})
-            _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0)
+            _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0, extra=rx_tag)
         except (BrokenPipeError, ConnectionResetError):
             _log_access(cip, "/v1/messages", 499, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin="client_abort", ttft_ms=ttft_ms, t0=t0)
         except (http.client.HTTPException, OSError, TimeoutError) as exc:
