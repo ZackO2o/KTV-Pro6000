@@ -446,7 +446,25 @@ impl AnswerRunawayDetector {
             return false;
         }
         let cur = self.pos as u32;
-        if self.wlen >= 8 {
+        /* KTV v9.31: Exempt <=3-distinct-token padding/borders (ASCII rules, `|---|---|`, hex zeros) inside code blocks
+         * from short 8/16-gram repeat trips while keeping the 256-token catastrophic collapse guard (<14.1%) intact! */
+        let code_low_card_pad = if in_code_block && self.wlen >= 8 {
+            let mut uniq = [0u32; 4];
+            let mut nu = 0usize;
+            for &t in &self.window[..self.wlen] {
+                if !uniq[..nu].contains(&t) {
+                    if nu >= 4 {
+                        break;
+                    }
+                    uniq[nu] = t;
+                    nu += 1;
+                }
+            }
+            nu <= 3
+        } else {
+            false
+        };
+        if self.wlen >= 8 && !code_low_card_pad {
             let s8 = &self.window[self.wlen - 8..self.wlen];
             let t8 = Self::hash_slice(s8);
             /* Wave 12F + v9.27: 8-gram repeat gated by low 3-gram diversity so Collatz/math derivations NEVER false-trigger! */
@@ -459,7 +477,7 @@ impl AnswerRunawayDetector {
                 }
             }
         }
-        if self.wlen >= 16 {
+        if self.wlen >= 16 && !code_low_card_pad {
             let t16 = Self::hash_slice(&self.window);
             let thresh16 = if in_code_block {
                 24
@@ -631,6 +649,87 @@ struct PrefillingSlot {
     t_prefill: Instant,
 }
 
+/// KTV v9.31 Per-Depth Conditional Survival + Half-Life UCB Speculative Governor:
+/// Tracks exponentially decayed per-depth survival probabilities (`HALF_LIFE=32`, `MAX_WEIGHT=40`)
+/// with monotonic UCB bounds and EOS/max_tokens censoring so unobserved truncated suffixes never
+/// falsely shrink speculative depth.
+#[derive(Clone, Debug)]
+struct SpecSurvivalProfile {
+    weight: [f64; 15],
+    succ: [f64; 15],
+}
+
+impl SpecSurvivalProfile {
+    const MAX_DEPTH: usize = 15;
+    const HALF_LIFE: f64 = 32.0;
+    const MAX_WEIGHT: f64 = 40.0;
+
+    fn new() -> Self {
+        Self {
+            weight: [0.0; Self::MAX_DEPTH],
+            succ: [0.0; Self::MAX_DEPTH],
+        }
+    }
+
+    fn observe(&mut self, proposed: usize, accepted_drafts: usize, censored: bool) {
+        let n = proposed.min(Self::MAX_DEPTH);
+        if n == 0 {
+            return;
+        }
+        let decay = 0.5f64.powf(1.0 / Self::HALF_LIFE);
+        let acc = accepted_drafts.min(n);
+        for d in 0..acc {
+            self.weight[d] = (self.weight[d] * decay + 1.0).min(Self::MAX_WEIGHT);
+            self.succ[d] = (self.succ[d] * decay + 1.0).min(self.weight[d]);
+        }
+        if acc < n && !censored {
+            self.weight[acc] = (self.weight[acc] * decay + 1.0).min(Self::MAX_WEIGHT);
+            self.succ[acc] *= decay;
+            // Deeper offered positions behind a rejected prefix are falsified with gentle 0.5 weight
+            for d in (acc + 1)..n {
+                self.weight[d] = (self.weight[d] * decay + 0.5).min(Self::MAX_WEIGHT);
+                self.succ[d] *= decay;
+            }
+        }
+    }
+
+    fn optimal_gamma(&self, min_g: usize, max_g: usize, step_cost: f64) -> usize {
+        let lo = min_g.min(Self::MAX_DEPTH);
+        let hi = max_g.min(Self::MAX_DEPTH).max(lo);
+        let mut q = [0.72f64; Self::MAX_DEPTH];
+        let ln20 = 20.0f64.ln();
+        for d in 0..hi {
+            let w = self.weight[d];
+            let raw = if w < 0.5 {
+                0.72
+            } else {
+                let mu = (self.succ[d] / w).clamp(0.0, 1.0);
+                let bonus = (ln20 / (2.0 * w)).sqrt();
+                (mu + bonus).min(1.0)
+            };
+            q[d] = if d == 0 { raw } else { raw.min(q[d - 1]) };
+        }
+        let mut best_g = lo;
+        let mut best_score = -1.0f64;
+        let mut exp_tok = 1.0f64;
+        let mut reach = 1.0f64;
+        for w in 0..=hi {
+            if w > 0 {
+                reach *= q[w - 1];
+                exp_tok += reach;
+            }
+            if w >= lo {
+                let score = exp_tok / (1.0 + step_cost * (w as f64));
+                if score > best_score {
+                    best_score = score;
+                    best_g = w;
+                }
+            }
+        }
+        best_g
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct ActiveSlot {
     slot_id: i32,
@@ -665,11 +764,12 @@ struct ActiveSlot {
     verify_steps: usize,
     sam_hits: usize,
     dspark_steps: usize,
-    /// KTV v2.2 Exact Cost-Model Geometric Probability SpecGovernor state
+    /// KTV v2.2 + v9.31 Exact Cost-Model + Per-Depth UCB Survival SpecGovernor state
     spec_acc: f64,
     spec_rej: f64,
     spec_stay: usize,
     spec_short_mode: bool,
+    spec_survival: SpecSurvivalProfile,
     total_hits: u64,
     total_misses: u64,
 }
@@ -723,6 +823,9 @@ impl ActiveSlot {
             if kv_len >= 16_384 {
                 return if self.spec_short_mode { 5 } else { 7 };
             }
+            if self.verify_steps >= 6 {
+                return self.spec_survival.optimal_gamma(5, 15, 0.055);
+            }
             if self.spec_short_mode { 5 } else { 15 }
         } else {
             /* Concurrency-Aware Multi-Slot SpecGovernor (KTV v9.21: global B=256 verification budget, 1-round 5-tok D-Spark):
@@ -775,16 +878,24 @@ impl ActiveSlot {
                     return max_g.min(5);
                 }
             }
+            if self.verify_steps >= 6 && live_hit_pct >= 90.0 {
+                let step_cost = if concurrency >= 12 { 0.075 } else { 0.042 };
+                return self.spec_survival.optimal_gamma(max_g.min(2), max_g, step_cost);
+            }
             let brief_g = max_g.min(5);
             if self.spec_short_mode { brief_g } else { max_g }
         }
     }
 
     fn update_spec_cost_model(&mut self, proposed_drafts: usize, accepted_total: usize, truncated: bool, concurrency: usize) {
-        if proposed_drafts == 0 || truncated {
+        if proposed_drafts == 0 {
             return;
         }
         let accepted_drafts = accepted_total.saturating_sub(1).min(proposed_drafts);
+        self.spec_survival.observe(proposed_drafts, accepted_drafts, truncated);
+        if truncated {
+            return;
+        }
         let had_rej = if accepted_drafts < proposed_drafts { 1.0 } else { 0.0 };
         self.spec_acc = 0.92 * self.spec_acc + accepted_drafts as f64;
         self.spec_rej = 0.92 * self.spec_rej + had_rej;
@@ -878,6 +989,7 @@ impl ActiveSlot {
             spec_rej: 0.0,
             spec_stay: 0,
             spec_short_mode: false,
+            spec_survival: SpecSurvivalProfile::new(),
             total_hits: 0,
             total_misses: 0,
         }
@@ -1768,7 +1880,7 @@ fn spawn_continuous_batch_engine(
                     // - Tier 2 (1025..=65536): Super-Packed Giant Multi-Slot Prefill (ktv_rt_prefill_giant_multi_slot)
                     //   Runs up to 64 simultaneous medium/long prompts in ONE SINGLE 40-layer PCIe 5.0 Cold-Expert Sweep!
                     let avail_slots = max_slots - (active.len() + prefilling.len());
-                    let mut pack_n = 0usize;
+                    let mut pack_indices: Vec<usize> = Vec::new();
                     let mut pack_sum_uncached = 0usize;
                     let mut pack_total_need_kv = 0usize;
                     if waiting.len() >= 2 && avail_slots >= 2 {
@@ -1789,18 +1901,26 @@ fn spawn_continuous_batch_engine(
                         }
                         if first_uncached_lcp < 64 {
                             let max_pack_budget = if active.is_empty() { 24576usize } else { 16384usize };
-                            for j in waiting.iter().take(avail_slots) {
+                            // KTV v9.31 O(N) Pairable-Partner Pre-Filter: always anchors FIFO on waiting[0],
+                            // skips oversized intermediate prompts instead of stalling packing when a pairable partner fits!
+                            let scan_limit = waiting.len().min(avail_slots.saturating_mul(2).max(8));
+                            for (wi, j) in waiting.iter().take(scan_limit).enumerate() {
+                                if pack_indices.len() >= avail_slots {
+                                    break;
+                                }
                                 if !j.raw_images.is_empty()
                                     || j.response_format.is_some()
                                     || j.prompt_ids.is_empty()
                                     || j.prompt_ids.len() >= rt.max_seq_len
                                     || !is_penalty_free(&j.params)
                                 {
-                                    break;
+                                    if wi == 0 { break; }
+                                    continue;
                                 }
                                 let unc = rt.estimate_uncached_suffix_len(&j.prompt_ids, j.lora_scale);
                                 if unc == 0 || pack_sum_uncached + unc > max_pack_budget {
-                                    break;
+                                    if wi == 0 { break; }
+                                    continue;
                                 }
                                 // KTV v5.2: If a prompt carries an uncached >=1024-tok shared system/repo boundary
                                 // before `<｜User｜>`, route it via `prefill_slot_vl_ex` so Dual-Anchor pins the clean
@@ -1811,30 +1931,33 @@ fn spawn_continuous_batch_engine(
                                     .rposition(|&t| t == user_tok_id || t == sys_tok_id)
                                     .is_some_and(|p| p >= 1024 && p > cached_j && p + 8 < j.prompt_ids.len());
                                 if has_uncached_boundary {
-                                    break;
+                                    if wi == 0 { break; }
+                                    continue;
                                 }
                                 pack_sum_uncached += unc;
                                 pack_total_need_kv += unc + 128;
-                                pack_n += 1;
+                                pack_indices.push(wi);
                             }
                         }
                     }
 
-                    if pack_n >= 2 {
+                    if pack_indices.len() >= 2 {
                         rt.ensure_kv_headroom(pack_total_need_kv + 512);
                         if !active.is_empty() && rt.kv_pool_free_tokens() < pack_total_need_kv {
                             break;
                         }
-                        let mut jobs = Vec::with_capacity(pack_n);
-                        let mut sids = Vec::with_capacity(pack_n);
-                        for _ in 0..pack_n {
+                        let mut jobs = Vec::with_capacity(pack_indices.len());
+                        let mut sids = Vec::with_capacity(pack_indices.len());
+                        for &wi in pack_indices.iter().rev() {
                             if let Some(sid) = rt.slot_alloc() {
                                 sids.push(sid);
-                                jobs.push(waiting.pop_front().unwrap());
+                                jobs.push(waiting.remove(wi).unwrap());
                             } else {
                                 break;
                             }
                         }
+                        sids.reverse();
+                        jobs.reverse();
                         let prompts_ref: Vec<&[u32]> = jobs.iter().map(|j| j.prompt_ids.as_slice()).collect();
                         let scales: Vec<f32> = jobs.iter().map(|j| j.lora_scale).collect();
                         let params_ref: Vec<&SamplingParams> = jobs.iter().map(|j| &j.params).collect();
@@ -2433,9 +2556,34 @@ fn spawn_continuous_batch_engine(
                          * SpecMem/SAM hits consumed all 224 draft tokens and starved slots 15..31 to w=1!). */
                         let rem_slots = b.saturating_sub(i).max(1);
                         let fair_cap = (total_m_budget / rem_slots).min(15);
-                        let stoch_suffix_cap = if b >= 4 && s.job.params.temperature > 1e-5 { 0 } else { fair_cap };
-                        let suffix_cap = if grammar_active || !allow_spec { 0 } else { s.job.dspark_gamma.map(|g| g.min(15)).unwrap_or(stoch_suffix_cap).min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget) };
-                        let max_draft = if grammar_active || !allow_spec { 0 } else { gov_g.min(15).min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget) };
+                        // KTV v9.31: Unlock C>=2 Grammar-Constrained Speculative Decoding (up to 8 drafts at T=0, 5 at T>0)
+                        // using per-row host-side FSM masks (0 extra VRAM, 100% strict JSON Schema validity!).
+                        let grammar_cap = if s.job.params.temperature > 1e-5 { 5usize } else { 8usize };
+                        let eff_gov_g = if grammar_active {
+                            gov_g.max(grammar_cap).min(grammar_cap)
+                        } else {
+                            gov_g
+                        };
+                        let stoch_suffix_cap = if !grammar_active && b >= 4 && s.job.params.temperature > 1e-5 {
+                            0
+                        } else if grammar_active {
+                            fair_cap.min(grammar_cap)
+                        } else {
+                            fair_cap
+                        };
+                        let suffix_cap = if !allow_spec {
+                            0
+                        } else {
+                            s.job.dspark_gamma.map(|g| g.min(if grammar_active { grammar_cap } else { 15 }))
+                                .unwrap_or(stoch_suffix_cap)
+                                .min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget)
+                        };
+                        let max_draft = if !allow_spec {
+                            0
+                        } else {
+                            eff_gov_g.min(if grammar_active { grammar_cap } else { 15 })
+                                .min(remain).min(room).min(think_draft_cap).min(fair_cap).min(total_m_budget)
+                        };
 
                         let mut sam_q = Vec::with_capacity(17);
                         let qstart = cur_pos.saturating_sub(15);
@@ -2551,6 +2699,34 @@ fn spawn_continuous_batch_engine(
                                 slot_proposed[i] = rel;
                             }
                         }
+                    }
+
+                    // KTV v9.31: Build per-row FSM bitmasks for active C>=2 grammar slots (trims any invalid draft suffix!)
+                    let mut global_row = 0usize;
+                    let mut ms_spec_masks: Vec<(usize, Vec<u32>)> = Vec::new();
+                    for (i, s) in active.iter().enumerate() {
+                        if let Some(fsm) = &s.grammar {
+                            if !s.in_thinking && slot_token_seqs[i].len() > 1 {
+                                let mut dv = slot_token_seqs[i][1..].to_vec();
+                                let lim = dv.len().min(8);
+                                let flat = vocab_grammar.build_spec_masks(fsm, &mut dv, lim);
+                                let n_rows = dv.len() + 1;
+                                slot_token_seqs[i].truncate(1 + dv.len());
+                                slot_proposed[i] = dv.len();
+                                if flat.len() >= n_rows * 4096 {
+                                    for r in 0..n_rows {
+                                        ms_spec_masks.push((
+                                            global_row + r,
+                                            flat[r * 4096..(r + 1) * 4096].to_vec(),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        global_row += slot_token_seqs[i].len();
+                    }
+                    if !ms_spec_masks.is_empty() {
+                        rt.set_ms_spec_vocab_masks(&ms_spec_masks);
                     }
 
                     let histories: Vec<&[u32]> = active.iter().map(|s| s.history.as_slice()).collect();
@@ -7061,7 +7237,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.30","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.31","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -9191,5 +9367,54 @@ mod wave12k_dsml_tests {
         assert!(req.has_tools);
         assert!(req.temperature >= 0.65, "cross-turn guard must NOT reset on harness repeat-tool-reminder: T={}", req.temperature);
         assert_eq!(req.max_thinking_tokens, Some(512));
+    }
+
+    #[test]
+    fn test_v931_survival_governor_and_code_padding_exemption() {
+        // 1. SpecSurvivalProfile: high acceptance -> deep gamma (>=12); low acceptance -> shallow gamma (==5)
+        let mut high = SpecSurvivalProfile::new();
+        for _ in 0..24 {
+            high.observe(15, 14, false);
+        }
+        assert!(high.optimal_gamma(5, 15, 0.055) >= 12, "high-acceptance profile should pick deep gamma");
+
+        let mut low = SpecSurvivalProfile::new();
+        for _ in 0..24 {
+            low.observe(10, 1, false);
+        }
+        assert_eq!(low.optimal_gamma(5, 15, 0.055), 5, "low-acceptance profile should clamp to min_g=5");
+
+        // 2. EOS/budget censoring must NOT penalize unobserved suffix depths!
+        let mut cens = SpecSurvivalProfile::new();
+        for _ in 0..16 {
+            cens.observe(15, 15, false);
+        }
+        let g_before = cens.optimal_gamma(5, 15, 0.055);
+        for _ in 0..8 {
+            // Truncated at 2 tokens because max_tokens ended — must NOT drop depth 3..15!
+            cens.observe(15, 2, true);
+        }
+        let g_after = cens.optimal_gamma(5, 15, 0.055);
+        assert_eq!(g_before, g_after, "censored truncation must not shrink gamma: before={g_before} after={g_after}");
+
+        // 3. AnswerRunawayDetector: <=3-distinct-token code padding (<256 tok) must NOT false-trip thresh16,
+        //    while >=256 tok catastrophic collapse inside code block STILL trips!
+        #[cfg(target_os = "linux")]
+        {
+            let mut det = AnswerRunawayDetector::new();
+            for step in 0..220usize {
+                let tok = [901u32, 902, 901][step % 3];
+                assert!(!det.observe(tok, true, 8192), "short <=3-token code border/padding must not false-trip at step={step}");
+            }
+            let mut tripped = false;
+            for step in 220..300usize {
+                let tok = [901u32, 902, 901][step % 3];
+                if det.observe(tok, true, 8192) {
+                    tripped = true;
+                    break;
+                }
+            }
+            assert!(tripped, "256+ token catastrophic collapse in code block must still break");
+        }
     }
 }

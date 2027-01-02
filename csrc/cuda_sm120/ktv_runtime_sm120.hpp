@@ -443,6 +443,8 @@ int ktv_rt_prefill_packed_multi_slot(
 
 /* Streaming per-tile Engram fetch callback (avoids 48 GiB host Engram buffers at 128K-1M context!) */
 typedef void (*KtvEngramTileFn)(void* user_ctx, int layer, int tile_off, int tile_len, float* dst_f32);
+/* KTV v9.31 Compact FP8+UE8M0 Engram Callback: packs [tile_len, 24, 264] raw bytes (3.88x less PCIe H2D, 0 CPU dequant!) */
+typedef void (*KtvEngramCompactFn)(void* user_ctx, int layer, int tile_off, int tile_len, uint8_t* dst_compact_u8);
 
 /* KTV v2.2 Dynamic 64K-96K Single-Sweep VL Giant Prefill with streaming tile Engram, 3-slot async DMA ring,
  * cross-phase cold prefetch, and fused Gate+Up MXFP8 Tensor Core experts (100% lossless!) */
@@ -521,6 +523,8 @@ int ktv_rt_bench_concurrent_decode(
 
 /* KTV v2.6 Async Overlapped Engram Callback (fires right before L1 & L14 so SATA pread overlaps 100% with L0 & L1..13!) */
 void ktv_rt_set_engram_async_cb(KtvRuntime* rt, KtvEngramTileFn cb, void* ctx);
+/* KTV v9.31 Compact FP8+UE8M0 Async Engram Callback (3.88x less H2D + 1-warp GPU coalesced dequant!) */
+void ktv_rt_set_engram_compact_cb(KtvRuntime* rt, KtvEngramCompactFn cb, void* ctx);
 
 /* Bit-Exact Radix Prefix KV Cache Snapshot (Save/Restore full SWA + CSA2 + D-Spark KV in <1 ms over PCIe 5.0!). */
 size_t ktv_rt_kv_snapshot_bytes(KtvRuntime* rt, int prefix_len);
@@ -589,6 +593,14 @@ int ktv_rt_slot_forward_tree(
 /* KTV v6.0 Wave 14B: Per-Row Speculative Grammar Vocab Bitmasks (M <= 16 rows x 4096 u32 words -> unlocks full M=1..16 SpecDec for JSON Schema!) */
 int ktv_rt_set_spec_vocab_masks(
     KtvRuntime* rt,
+    const uint32_t* masks_flat, /* [n_rows * 4096] or nullptr to clear */
+    int n_rows
+);
+
+/* KTV v9.31 Per-Row Multi-Slot Speculative Grammar Bitmasks (unlocks C>=2 JSON/Schema SpecDec with 0 extra VRAM!) */
+int ktv_rt_set_ms_spec_vocab_masks(
+    KtvRuntime* rt,
+    const int* row_indices,     /* [n_rows] global packed token row indices in [0, MAX_MS_TOKENS) */
     const uint32_t* masks_flat, /* [n_rows * 4096] or nullptr to clear */
     int n_rows
 );

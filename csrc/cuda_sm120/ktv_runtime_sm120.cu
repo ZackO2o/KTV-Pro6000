@@ -4916,6 +4916,46 @@ __global__ void k_capture_main_hidden(const float* __restrict__ h, float* __rest
     main_h[(size_t)m * (3 * DS_HIDDEN) + (size_t)slot * DS_HIDDEN + d] = avg;
 }
 
+static constexpr size_t KTV_ENGRAM_COMPACT_HEAD_BYTES = 264;
+static constexpr size_t KTV_ENGRAM_COMPACT_TOK_BYTES  = 24 * KTV_ENGRAM_COMPACT_HEAD_BYTES; /* 6,336 B/tok (3.88x < 24,576 B) */
+
+__device__ __forceinline__ float ktv_fp8_e4m3_to_f32(uint8_t b) {
+    float sgn = (b & 0x80u) ? -1.0f : 1.0f;
+    int exp = (int)((b >> 3) & 0x0Fu);
+    int man = (int)(b & 0x07u);
+    if (exp == 15 && man == 7) return 0.0f;
+    if (exp == 0) return sgn * ((float)man * 0.125f) * 0.015625f;
+    return sgn * (1.0f + (float)man * 0.125f) * ldexpf(1.0f, exp - 7);
+}
+
+__device__ __forceinline__ float ktv_ue8m0_to_f32(uint8_t e) {
+    if (e == 0xFFu) return 0.0f;
+    if (e == 0u) return __uint_as_float(0x00400000u);
+    return __uint_as_float(((uint32_t)e) << 23);
+}
+
+/* KTV v9.31: 1-Warp-Coalesced GPU Compact FP8+UE8M0 Engram Dequant (0-ULP parity with CPU LUT, 0 extra VRAM!)
+ * grid=(24, M), block=(64); each thread loads 4 contiguous FP8 bytes (1 u32) in the same scale block and writes float4. */
+__global__ void k_engram_dequant_compact_f32(
+    const uint8_t* __restrict__ src_compact, /* [M, 24, 264] */
+    float* __restrict__ dst_f32,             /* [M, 6144] */
+    int M
+) {
+    int h = blockIdx.x;
+    int m = blockIdx.y;
+    int tid = threadIdx.x; /* 0..63 -> 4 elements each = 256 */
+    if (m >= M || h >= 24 || tid >= 64) return;
+    const uint8_t* row = src_compact + ((size_t)m * 24 + (size_t)h) * KTV_ENGRAM_COMPACT_HEAD_BYTES;
+    uint32_t w4 = ((const uint32_t*)row)[tid];
+    float scv = ktv_ue8m0_to_f32(row[256 + (tid >> 3)]);
+    float4 out4;
+    out4.x = ktv_fp8_e4m3_to_f32((uint8_t)(w4 & 0xFFu)) * scv;
+    out4.y = ktv_fp8_e4m3_to_f32((uint8_t)((w4 >> 8) & 0xFFu)) * scv;
+    out4.z = ktv_fp8_e4m3_to_f32((uint8_t)((w4 >> 16) & 0xFFu)) * scv;
+    out4.w = ktv_fp8_e4m3_to_f32((uint8_t)((w4 >> 24) & 0xFFu)) * scv;
+    ((float4*)(dst_f32 + ((size_t)m * 24 + (size_t)h) * 256))[tid] = out4;
+}
+
 /* Batched Engram gated residual add: grid=(4, M), block=(256); skips image tokens when image_mask[m]!=0! */
 __global__ void k_engram_gate_add_batch(
     float* __restrict__ h,                 /* [M, 4, 5120] */
@@ -13603,6 +13643,8 @@ struct KtvRuntime {
     MsHotGroupGpu* d_ms_hot_groups = nullptr;
     KtvEngramTileFn engram_async_cb = nullptr;
     void* engram_async_ctx = nullptr;
+    KtvEngramCompactFn engram_compact_cb = nullptr; /* KTV v9.31: Compact FP8+UE8M0 direct H2D + GPU dequant */
+    void* engram_compact_ctx = nullptr;
     std::vector<float> h_engram_async_buf;
 
     /* Global weights */
@@ -13620,6 +13662,10 @@ struct KtvRuntime {
     uint32_t* d_spec_vocab_masks = nullptr; /* Wave 14B: [16 * 4096] per-row JSON grammar bitmasks (256 KiB) */
     std::vector<uint32_t> h_spec_vocab_masks; /* Wave 14C: Host copy for exact Conditioned-Mask Leviathan (TVD=0!) */
     int       spec_vocab_masks_n = 0;
+    /* KTV v9.31: Host-only per-row multi-slot speculative grammar bitmasks (0 extra VRAM, unlocks C>=2 JSON SpecDec!) */
+    std::vector<uint32_t> h_ms_spec_vocab_masks;
+    uint8_t   h_ms_row_has_mask[MAX_MS_TOKENS] = {0};
+    bool      ms_spec_mask_any = false;
     uint32_t* d_ms_prev_tok = nullptr;      /* Wave 14B: [MAX_KV_SLOTS] GPU multi-slot Markov state */
     uint32_t* d_ms_draft_toks = nullptr;    /* Wave 14B: [MAX_KV_SLOTS * 5] GPU multi-slot draft outputs */
     float*    d_ms_draft_confs = nullptr;   /* Wave 14B: [MAX_KV_SLOTS * 5] GPU multi-slot conf outputs */
@@ -19836,6 +19882,28 @@ int ktv_rt_set_spec_vocab_masks(KtvRuntime* rt, const uint32_t* masks_flat, int 
     return 0;
 }
 
+int ktv_rt_set_ms_spec_vocab_masks(KtvRuntime* rt, const int* row_indices, const uint32_t* masks_flat, int n_rows) {
+    if (!rt) return -1;
+    memset(rt->h_ms_row_has_mask, 0, sizeof(rt->h_ms_row_has_mask));
+    rt->ms_spec_mask_any = false;
+    if (!row_indices || !masks_flat || n_rows <= 0) return 0;
+    if (rt->h_ms_spec_vocab_masks.size() < (size_t)MAX_MS_TOKENS * 4096) {
+        rt->h_ms_spec_vocab_masks.assign((size_t)MAX_MS_TOKENS * 4096, 0u);
+    }
+    for (int i = 0; i < n_rows; ++i) {
+        int r = row_indices[i];
+        if (r < 0 || r >= MAX_MS_TOKENS) continue;
+        memcpy(
+            rt->h_ms_spec_vocab_masks.data() + (size_t)r * 4096,
+            masks_flat + (size_t)i * 4096,
+            4096 * sizeof(uint32_t)
+        );
+        rt->h_ms_row_has_mask[r] = 1;
+        rt->ms_spec_mask_any = true;
+    }
+    return 0;
+}
+
 size_t ktv_rt_kv_pool_free_tokens(KtvRuntime* rt) {
     if (!rt) return 0;
     return rt->free_page_stack.size() * (size_t)KV_PAGE_TOKENS;
@@ -22323,6 +22391,12 @@ void ktv_rt_set_engram_async_cb(KtvRuntime* rt, KtvEngramTileFn cb, void* ctx) {
     rt->engram_async_ctx = ctx;
 }
 
+void ktv_rt_set_engram_compact_cb(KtvRuntime* rt, KtvEngramCompactFn cb, void* ctx) {
+    if (!rt) return;
+    rt->engram_compact_cb = cb;
+    rt->engram_compact_ctx = ctx;
+}
+
 static int slot_forward_batch_internal(
     KtvRuntime* rt,
     int slot_id,
@@ -22458,23 +22532,36 @@ static int slot_forward_batch_internal(
                                         && rt->d_tree_depths && rt->d_tree_anc_mask && rt->d_tree_win_kv_save
                                         && rt->d1_tree_depths && rt->d1_tree_anc_mask && rt->d1_tree_win_kv_save)));
     for (int L = 0; L < rt->num_layers; ++L) {
-        /* KTV v9.1a: Promote L1 into Dual-GPU Super-Graph (35/40 layers!) by running its Engram add first! */
+        /* KTV v9.1a + v9.31: Promote L1 into Dual-GPU Super-Graph (35/40 layers!) with compact FP8+UE8M0 Engram! */
         if (L == 1 && allow_multi_graph && rt->num_layers == 40
             && rt->layers[1].engram_wkv.w != nullptr && rt->layers[1].engram_q_w != nullptr) {
             double te0 = now_ms();
             const float* eng_ptr = engram_l1_batch;
             float* pin_buf = rt->h_engram_in_pin;
-            if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
-                if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
-                    rt->engram_async_cb(rt->engram_async_ctx, 1, 0, m_tokens, pin_buf);
-                    eng_ptr = pin_buf;
-                }
-            }
-            if (eng_ptr != nullptr && m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
-                if (eng_ptr != pin_buf) memcpy(pin_buf, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4);
-                cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
+            bool compact_done = false;
+            if (eng_ptr == nullptr && rt->engram_compact_cb != nullptr
+                && m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                uint8_t* cpin = (uint8_t*)pin_buf;
+                rt->engram_compact_cb(rt->engram_compact_ctx, 1, 0, m_tokens, cpin);
+                cudaMemcpyAsync(rt->d_engram_kv, cpin, (size_t)m_tokens * KTV_ENGRAM_COMPACT_TOK_BYTES, cudaMemcpyHostToDevice, 0);
+                k_engram_dequant_compact_f32<<<dim3(24, m_tokens), 64>>>((const uint8_t*)rt->d_engram_kv, rt->d_engram_in, m_tokens);
                 run_fp8_linear(rt, rt->layers[1].engram_wkv, rt->d_engram_in, rt->d_engram_kv, m_tokens, DS_ENGRAM_OUT, DS_ENGRAM_IN);
                 k_engram_gate_add_batch<<<dim3(4, m_tokens), 256>>>(rt->d_h, rt->d_engram_kv, rt->layers[1].engram_q_w, rt->layers[1].engram_k_w, nullptr);
+                compact_done = true;
+            }
+            if (!compact_done) {
+                if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
+                    if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                        rt->engram_async_cb(rt->engram_async_ctx, 1, 0, m_tokens, pin_buf);
+                        eng_ptr = pin_buf;
+                    }
+                }
+                if (eng_ptr != nullptr && m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                    if (eng_ptr != pin_buf) memcpy(pin_buf, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4);
+                    cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
+                    run_fp8_linear(rt, rt->layers[1].engram_wkv, rt->d_engram_in, rt->d_engram_kv, m_tokens, DS_ENGRAM_OUT, DS_ENGRAM_IN);
+                    k_engram_gate_add_batch<<<dim3(4, m_tokens), 256>>>(rt->d_h, rt->d_engram_kv, rt->layers[1].engram_q_w, rt->layers[1].engram_k_w, nullptr);
+                }
             }
             eng_acc += (now_ms() - te0);
         }
@@ -22782,34 +22869,47 @@ static int slot_forward_batch_internal(
         if (do_xray) cudaEventRecord(xe0, 0);
         LayerGpu& lg = rt->layers[L];
 
-        /* 2a. Optional L1 / L14 Engram (Rust 2-thread parallel L1+L14 io_uring -> direct zero-thread-spawn wait & pinned H2D!) */
+        /* 2a. Optional L1 / L14 Engram (KTV v9.31 compact FP8+UE8M0 direct H2D + 1-warp GPU dequant, 3.88x less PCIe!) */
         const float* eng_ptr = (L == 1) ? engram_l1_batch : (L == 14 ? engram_l14_batch : nullptr);
         if ((L == 1 || L == 14) && lg.engram_wkv.w != nullptr && lg.engram_q_w != nullptr) {
             double te0 = now_ms();
             float* pin_buf = (L == 14 && rt->h_engram_in_pin2 != nullptr) ? rt->h_engram_in_pin2 : rt->h_engram_in_pin;
-            if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
-                if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
-                    rt->engram_async_cb(rt->engram_async_ctx, L, 0, m_tokens, pin_buf);
-                    eng_ptr = pin_buf;
-                } else {
-                    if (rt->h_engram_async_buf.size() < (size_t)m_tokens * DS_ENGRAM_IN) {
-                        rt->h_engram_async_buf.resize((size_t)m_tokens * DS_ENGRAM_IN);
-                    }
-                    rt->engram_async_cb(rt->engram_async_ctx, L, 0, m_tokens, rt->h_engram_async_buf.data());
-                    eng_ptr = rt->h_engram_async_buf.data();
-                }
-            }
-            if (eng_ptr != nullptr) {
-                if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
-                    if (eng_ptr != pin_buf) {
-                        memcpy(pin_buf, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4);
-                    }
-                    cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
-                } else {
-                    cudaMemcpy(rt->d_engram_in, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice);
-                }
+            bool compact_done = false;
+            if (eng_ptr == nullptr && rt->engram_compact_cb != nullptr
+                && m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                uint8_t* cpin = (uint8_t*)pin_buf;
+                rt->engram_compact_cb(rt->engram_compact_ctx, L, 0, m_tokens, cpin);
+                cudaMemcpyAsync(rt->d_engram_kv, cpin, (size_t)m_tokens * KTV_ENGRAM_COMPACT_TOK_BYTES, cudaMemcpyHostToDevice, 0);
+                k_engram_dequant_compact_f32<<<dim3(24, m_tokens), 64>>>((const uint8_t*)rt->d_engram_kv, rt->d_engram_in, m_tokens);
                 run_fp8_linear(rt, lg.engram_wkv, rt->d_engram_in, rt->d_engram_kv, m_tokens, DS_ENGRAM_OUT, DS_ENGRAM_IN);
                 k_engram_gate_add_batch<<<dim3(4, m_tokens), 256>>>(rt->d_h, rt->d_engram_kv, lg.engram_q_w, lg.engram_k_w, d_imask);
+                compact_done = true;
+            }
+            if (!compact_done) {
+                if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
+                    if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                        rt->engram_async_cb(rt->engram_async_ctx, L, 0, m_tokens, pin_buf);
+                        eng_ptr = pin_buf;
+                    } else {
+                        if (rt->h_engram_async_buf.size() < (size_t)m_tokens * DS_ENGRAM_IN) {
+                            rt->h_engram_async_buf.resize((size_t)m_tokens * DS_ENGRAM_IN);
+                        }
+                        rt->engram_async_cb(rt->engram_async_ctx, L, 0, m_tokens, rt->h_engram_async_buf.data());
+                        eng_ptr = rt->h_engram_async_buf.data();
+                    }
+                }
+                if (eng_ptr != nullptr) {
+                    if (m_tokens <= KTV_MAX_SPEC_TOKENS && pin_buf != nullptr) {
+                        if (eng_ptr != pin_buf) {
+                            memcpy(pin_buf, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4);
+                        }
+                        cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
+                    } else {
+                        cudaMemcpy(rt->d_engram_in, eng_ptr, (size_t)m_tokens * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice);
+                    }
+                    run_fp8_linear(rt, lg.engram_wkv, rt->d_engram_in, rt->d_engram_kv, m_tokens, DS_ENGRAM_OUT, DS_ENGRAM_IN);
+                    k_engram_gate_add_batch<<<dim3(4, m_tokens), 256>>>(rt->d_h, rt->d_engram_kv, lg.engram_q_w, lg.engram_k_w, d_imask);
+                }
             }
             eng_acc += (now_ms() - te0);
         }
@@ -30631,27 +30731,40 @@ int ktv_rt_decode_multi_slot_spec(
         const float* eng_ptr = (L == 1) ? engram_l1_batch : (L == 14 ? engram_l14_batch : nullptr);
         if ((L == 1 || L == 14) && lg.engram_wkv.w != nullptr && lg.engram_q_w != nullptr) {
             float* pin_buf = (L == 14 && rt->h_engram_in_pin2 != nullptr) ? rt->h_engram_in_pin2 : rt->h_engram_in_pin;
-            if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
-                if (total_M <= MAX_MS_TOKENS && pin_buf != nullptr) {
-                    rt->engram_async_cb(rt->engram_async_ctx, L, 0, total_M, pin_buf);
-                    eng_ptr = pin_buf;
-                } else {
-                    if (rt->h_engram_async_buf.size() < (size_t)total_M * DS_ENGRAM_IN) {
-                        rt->h_engram_async_buf.resize((size_t)total_M * DS_ENGRAM_IN);
-                    }
-                    rt->engram_async_cb(rt->engram_async_ctx, L, 0, total_M, rt->h_engram_async_buf.data());
-                    eng_ptr = rt->h_engram_async_buf.data();
-                }
-            }
-            if (eng_ptr != nullptr) {
-                if (total_M <= MAX_MS_TOKENS && pin_buf != nullptr) {
-                    if (eng_ptr != pin_buf) memcpy(pin_buf, eng_ptr, (size_t)total_M * DS_ENGRAM_IN * 4);
-                    cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)total_M * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
-                } else {
-                    cudaMemcpy(rt->d_engram_in, eng_ptr, (size_t)total_M * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice);
-                }
+            bool compact_done = false;
+            if (eng_ptr == nullptr && rt->engram_compact_cb != nullptr
+                && total_M <= MAX_MS_TOKENS && pin_buf != nullptr) {
+                uint8_t* cpin = (uint8_t*)pin_buf;
+                rt->engram_compact_cb(rt->engram_compact_ctx, L, 0, total_M, cpin);
+                cudaMemcpyAsync(rt->d_engram_kv, cpin, (size_t)total_M * KTV_ENGRAM_COMPACT_TOK_BYTES, cudaMemcpyHostToDevice, 0);
+                k_engram_dequant_compact_f32<<<dim3(24, total_M), 64>>>((const uint8_t*)rt->d_engram_kv, rt->d_engram_in, total_M);
                 run_fp8_linear(rt, lg.engram_wkv, rt->d_engram_in, rt->d_engram_kv, total_M, DS_ENGRAM_OUT, DS_ENGRAM_IN);
                 k_engram_gate_add_batch<<<dim3(4, total_M), 256>>>(rt->d_h, rt->d_engram_kv, lg.engram_q_w, lg.engram_k_w);
+                compact_done = true;
+            }
+            if (!compact_done) {
+                if (eng_ptr == nullptr && rt->engram_async_cb != nullptr) {
+                    if (total_M <= MAX_MS_TOKENS && pin_buf != nullptr) {
+                        rt->engram_async_cb(rt->engram_async_ctx, L, 0, total_M, pin_buf);
+                        eng_ptr = pin_buf;
+                    } else {
+                        if (rt->h_engram_async_buf.size() < (size_t)total_M * DS_ENGRAM_IN) {
+                            rt->h_engram_async_buf.resize((size_t)total_M * DS_ENGRAM_IN);
+                        }
+                        rt->engram_async_cb(rt->engram_async_ctx, L, 0, total_M, rt->h_engram_async_buf.data());
+                        eng_ptr = rt->h_engram_async_buf.data();
+                    }
+                }
+                if (eng_ptr != nullptr) {
+                    if (total_M <= MAX_MS_TOKENS && pin_buf != nullptr) {
+                        if (eng_ptr != pin_buf) memcpy(pin_buf, eng_ptr, (size_t)total_M * DS_ENGRAM_IN * 4);
+                        cudaMemcpyAsync(rt->d_engram_in, pin_buf, (size_t)total_M * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice, 0);
+                    } else {
+                        cudaMemcpy(rt->d_engram_in, eng_ptr, (size_t)total_M * DS_ENGRAM_IN * 4, cudaMemcpyHostToDevice);
+                    }
+                    run_fp8_linear(rt, lg.engram_wkv, rt->d_engram_in, rt->d_engram_kv, total_M, DS_ENGRAM_OUT, DS_ENGRAM_IN);
+                    k_engram_gate_add_batch<<<dim3(4, total_M), 256>>>(rt->d_h, rt->d_engram_kv, lg.engram_q_w, lg.engram_k_w);
+                }
             }
         }
 
@@ -32046,6 +32159,15 @@ int ktv_rt_decode_multi_slot_spec(
         for (int s = s_cur; s < s_end; ++s) {
             if (rt->slot_vocab_mask_active[slot_ids[s]]) { chunk_any_mask = true; break; }
         }
+        if (!chunk_any_mask && rt->ms_spec_mask_any) {
+            for (int r = 0; r < chunk_m; ++r) {
+                int grow = base_tok + r;
+                if (grow < MAX_MS_TOKENS && rt->h_ms_row_has_mask[grow]) {
+                    chunk_any_mask = true;
+                    break;
+                }
+            }
+        }
         bool chunk_all_greedy_nopen = !chunk_any_mask && (chunk_m >= 4) && (rt->d_head_nv4_w != nullptr);
         if (chunk_all_greedy_nopen) {
             for (int s = s_cur; s < s_end; ++s) {
@@ -32213,7 +32335,10 @@ int ktv_rt_decode_multi_slot_spec(
                 for (int i = 0; i < w; ++i) {
                     float* lg = rt->h_ms_logits_pinned + (size_t)(local_off + i) * DS_VOCAB;
                     if (use_pen) apply_penalties_host(lg, DS_VOCAB, rolling_counts, pp, fp, rp);
-                    const uint32_t* h_vm = rt->slot_vocab_mask_active[sid] ? rt->h_slot_vocab_mask[sid].data() : nullptr;
+                    int grow = base_tok + local_off + i;
+                    const uint32_t* h_vm = (rt->ms_spec_mask_any && grow < MAX_MS_TOKENS && rt->h_ms_row_has_mask[grow])
+                        ? (rt->h_ms_spec_vocab_masks.data() + (size_t)grow * 4096)
+                        : (rt->slot_vocab_mask_active[sid] ? rt->h_slot_vocab_mask[sid].data() : nullptr);
                     uint32_t target_tok = sample_coupled_gumbel_logits_host(lg, DS_VOCAB, temp, tp, sd, sp + i, h_vm);
                     out_s[i] = target_tok;
                     if (use_pen) rolling_counts[target_tok] += 1;
@@ -32245,6 +32370,11 @@ int ktv_rt_decode_multi_slot_spec(
             local_off += w;
         }
         s_cur = s_end;
+    }
+    /* KTV v9.31: Auto-clear per-row multi-slot speculative masks immediately so stale masks never leak! */
+    if (rt->ms_spec_mask_any) {
+        memset(rt->h_ms_row_has_mask, 0, sizeof(rt->h_ms_row_has_mask));
+        rt->ms_spec_mask_any = false;
     }
     /* KTV v2.5 Single-Launch 40-Layer Multi-Slot Speculative Rollback (replaces up to 38,400 cudaMemcpyAsync calls with 1!) */
     if (n_rb > 0) {

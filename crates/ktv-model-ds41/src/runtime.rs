@@ -8,7 +8,8 @@
 //! - Exact disk-backed L1/L14 Engram (`pread` + RAM row cache) & Single Uncensored LoRA (`dynamic`/`merge`)
 
 use crate::tier_kv::{
-    NvmeKvStore, compute_head_digest, compute_lora_gram_fro_norm, compute_prefix_quality, retention_score,
+    NvmeKvStore, compute_head_digest, compute_lora_gram_fro_norm, compute_prefix_quality,
+    retention_score_gdsf,
 };
 use ktv_core::loader::ShardIndex;
 use ktv_core::safetensors::SafetensorsHeader;
@@ -117,6 +118,7 @@ impl Default for SamplingParams {
 }
 
 type KtvEngramTileFn = extern "C" fn(*mut c_void, c_int, c_int, c_int, *mut c_float);
+type KtvEngramCompactFn = extern "C" fn(*mut c_void, c_int, c_int, c_int, *mut u8);
 
 struct SingleEngramCtx<'a> {
     eng: &'a mut EngramDiskTables,
@@ -571,6 +573,11 @@ extern "C" {
         cb: Option<KtvEngramTileFn>,
         ctx: *mut c_void,
     );
+    fn ktv_rt_set_engram_compact_cb(
+        rt: *mut KtvRuntimeHandle,
+        cb: Option<KtvEngramCompactFn>,
+        ctx: *mut c_void,
+    );
     fn ktv_rt_slot_eval_nll_f64(
         rt: *mut KtvRuntimeHandle,
         slot_id: c_int,
@@ -592,6 +599,12 @@ extern "C" {
     ) -> c_int;
     fn ktv_rt_set_spec_vocab_masks(
         rt: *mut KtvRuntimeHandle,
+        masks_flat: *const u32,
+        n_rows: c_int,
+    ) -> c_int;
+    fn ktv_rt_set_ms_spec_vocab_masks(
+        rt: *mut KtvRuntimeHandle,
+        row_indices: *const c_int,
         masks_flat: *const u32,
         n_rows: c_int,
     ) -> c_int;
@@ -847,6 +860,54 @@ impl EngramClockCache {
     }
 }
 
+const KTV_ENGRAM_COMPACT_HEAD_BYTES: usize = 264;
+const KTV_ENGRAM_COMPACT_TOK_BYTES: usize = 24 * KTV_ENGRAM_COMPACT_HEAD_BYTES;
+
+/// KTV v9.31 Compact FP8+UE8M0 Engram row packer (264 B/head, 3.88x smaller than 1024 B F32, 0 CPU dequant).
+#[inline]
+fn pack_engram_264(
+    w256: &[u8; 256],
+    row_id: u64,
+    file: &File,
+    sbase: u64,
+    rsc: Option<&EngramPackedScales>,
+    out_dst: &mut [u8],
+) {
+    let sbuf = if let Some(s_arr) = rsc.and_then(|t| t.decode_row(row_id)) {
+        s_arr
+    } else {
+        let mut sb = [0u8; 8];
+        let soff = sbase + row_id * 8;
+        if file.read_exact_at(&mut sb, soff).is_err() {
+            out_dst[..256].fill(0);
+            out_dst[256..264].fill(0xFF);
+            return;
+        }
+        sb
+    };
+    out_dst[..256].copy_from_slice(w256);
+    out_dst[256..264].copy_from_slice(&sbuf);
+}
+
+/// KTV v9.31 Non-Blocking Linux THP Advisory:
+/// Calls `madvise(MADV_HUGEPAGE)` ONLY when sysfs confirms `enabled` allows `[always]`/`[madvise]`
+/// AND `defrag` is non-blocking (`[defer]` or `[never]`), preventing direct-reclaim latency spikes!
+fn advise_hugepage_if_nonblocking(ptr: *mut c_void, len: usize) {
+    if ptr.is_null() || len < (2 << 20) {
+        return;
+    }
+    let enabled = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled").unwrap_or_default();
+    let defrag = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag").unwrap_or_default();
+    let ok_enabled = enabled.contains("[always]") || enabled.contains("[madvise]");
+    let ok_defrag = defrag.contains("[defer]") || defrag.contains("[never]");
+    if ok_enabled && ok_defrag {
+        const MADV_HUGEPAGE: c_int = 14;
+        unsafe {
+            let _ = madvise(ptr, len, MADV_HUGEPAGE);
+        }
+    }
+}
+
 #[inline]
 fn dequant_engram_256(
     w256: &[u8; 256],
@@ -925,6 +986,7 @@ impl EngramPackedScales {
             }
             row_done += take_rows;
         }
+        advise_hugepage_if_nonblocking(packed.as_mut_ptr() as *mut c_void, packed.len() * 4);
         Ok(Self { packed, outliers })
     }
 
@@ -978,6 +1040,7 @@ impl EngramPackedScales {
                 v.copy_from_slice(&rec[8..16]);
                 outliers.insert(k, v);
             }
+            advise_hugepage_if_nonblocking(packed.as_mut_ptr() as *mut c_void, packed.len() * 4);
             Some(Self { packed, outliers })
         };
         let r0 = read_one(n0)?;
@@ -2007,18 +2070,17 @@ impl EngramDiskTables {
         }
     }
 
-    /// KTV v6.0 Single-Sweep Batched Multi-Slot Engram Fetch for ONE layer (0=L1, 1=L14):
-    /// Zero thread spawns, 1 io_uring READ_FIXED syscall saturating NCQ QD=256!
+    /// KTV v6.0 + v9.31 Single-Sweep Batched Multi-Slot Compact FP8+UE8M0 Engram Fetch (0 CPU dequant, 3.88x less H2D!)
     pub fn fetch_multi_slot_layer(
         &mut self,
         layer_slot: usize,
         histories: &[&[u32]],
         token_seqs: &[Vec<u32>],
         start_pos: &[i32],
-        out_buf: &mut Vec<f32>,
+        out_buf: &mut Vec<u8>,
     ) {
         let total_m: usize = token_seqs.iter().map(|v| v.len()).sum();
-        out_buf.resize(total_m * 6144, 0.0);
+        out_buf.resize(total_m * KTV_ENGRAM_COMPACT_TOK_BYTES, 0u8);
         if let Some(mm) = self.mmaps[layer_slot].as_ref() {
             let mult = &self.multipliers[layer_slot];
             let wbase = self.weight_base[layer_slot];
@@ -2047,11 +2109,12 @@ impl EngramDiskTables {
                         for h in 0..8 {
                             let p = self.primes[layer_slot][ng][h];
                             let row_id = (rolling.rem_euclid(p) + self.offsets[layer_slot][col]) as u64;
-                            let base = global_m * 6144 + col * 256;
+                            let base = global_m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                             if let Some(raw) = mm.row_256(wbase, row_id) {
-                                dequant_engram_256(raw, row_id, &self.files[layer_slot], self.scale_base[layer_slot], self.ram_scales[layer_slot].as_ref(), &self.fp8_lut, &mut out_buf[base..base + 256]);
+                                pack_engram_264(raw, row_id, &self.files[layer_slot], self.scale_base[layer_slot], self.ram_scales[layer_slot].as_ref(), &mut out_buf[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                             } else {
-                                out_buf[base..base + 256].fill(0.0);
+                                out_buf[base..base + 256].fill(0);
+                                out_buf[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
                             }
                             col += 1;
                         }
@@ -2095,16 +2158,15 @@ impl EngramDiskTables {
                     for h in 0..8 {
                         let p = self.primes[layer_slot][ng][h];
                         let row_id = (rolling.rem_euclid(p) + self.offsets[layer_slot][col]) as u64;
-                        let base = global_m * 6144 + col * 256;
+                        let base = global_m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(cached) = self.row_cache.get(layer_slot as u8, row_id) {
-                            dequant_engram_256(
+                            pack_engram_264(
                                 cached,
                                 row_id,
                                 &self.files[layer_slot],
                                 self.scale_base[layer_slot],
                                 self.ram_scales[layer_slot].as_ref(),
-                                &self.fp8_lut,
-                                &mut out_buf[base..base + 256],
+                                &mut out_buf[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES],
                             );
                         } else {
                             reqs.push((base, row_id));
@@ -2136,17 +2198,17 @@ impl EngramDiskTables {
         for (base, row_id) in reqs {
             let idx = miss_seen[&row_id];
             if ok_rows[idx] != 0 {
-                dequant_engram_256(
+                pack_engram_264(
                     &raw_rows[idx],
                     row_id,
                     &self.files[layer_slot],
                     self.scale_base[layer_slot],
                     self.ram_scales[layer_slot].as_ref(),
-                    &self.fp8_lut,
-                    &mut out_buf[base..base + 256],
+                    &mut out_buf[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES],
                 );
             } else {
-                out_buf[base..base + 256].fill(0.0);
+                out_buf[base..base + 256].fill(0);
+                out_buf[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
             }
         }
         let mut io_errs = 0usize;
@@ -2159,9 +2221,7 @@ impl EngramDiskTables {
         }
     }
 
-    /// Parallel L1-First Overlapped Async Fetch into `AsyncEngramWaitCtx`:
-    /// Hashes/looks up L1 FIRST and launches NVMe O_DIRECT io_uring immediately BEFORE hashing L14,
-    /// overlapping L14 hash/lookup + SATA io_uring on the calling thread behind in-flight L1 NVMe I/O!
+    /// Parallel L1-First Overlapped Compact FP8+UE8M0 Async Fetch into `AsyncEngramWaitCtx` (0 CPU dequant, 3.88x less H2D!).
     fn fetch_l1_l14_parallel_async(
         &mut self,
         history: &[u32],
@@ -2170,7 +2230,7 @@ impl EngramDiskTables {
         wait_ctx: &AsyncEngramWaitCtx,
     ) {
         if let (Some(mm0), Some(mm1)) = (self.mmaps[0].as_ref(), self.mmaps[1].as_ref()) {
-            let mut b1 = vec![0.0f32; count * 6144];
+            let mut b1 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             for m in 0..count {
                 let pos = start_pos + m;
                 let mut comp_toks = [self.pad_id; 4];
@@ -2187,16 +2247,16 @@ impl EngramDiskTables {
                     rolling ^= comp_toks[ng + 1].wrapping_mul(mult[ng + 1]);
                     for h in 0..8 {
                         let row_id = (rolling.rem_euclid(self.primes[0][ng][h]) + self.offsets[0][col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(raw) = mm0.row_256(self.weight_base[0], row_id) {
-                            dequant_engram_256(raw, row_id, &self.files[0], self.scale_base[0], self.ram_scales[0].as_ref(), &self.fp8_lut, &mut b1[base..base + 256]);
+                            pack_engram_264(raw, row_id, &self.files[0], self.scale_base[0], self.ram_scales[0].as_ref(), &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         }
                         col += 1;
                     }
                 }
             }
             wait_ctx.set_l1(b1);
-            let mut b14 = vec![0.0f32; count * 6144];
+            let mut b14 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             for m in 0..count {
                 let pos = start_pos + m;
                 let mut comp_toks = [self.pad_id; 4];
@@ -2213,9 +2273,9 @@ impl EngramDiskTables {
                     rolling ^= comp_toks[ng + 1].wrapping_mul(mult[ng + 1]);
                     for h in 0..8 {
                         let row_id = (rolling.rem_euclid(self.primes[1][ng][h]) + self.offsets[1][col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(raw) = mm1.row_256(self.weight_base[1], row_id) {
-                            dequant_engram_256(raw, row_id, &self.files[1], self.scale_base[1], self.ram_scales[1].as_ref(), &self.fp8_lut, &mut b14[base..base + 256]);
+                            pack_engram_264(raw, row_id, &self.files[1], self.scale_base[1], self.ram_scales[1].as_ref(), &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         }
                         col += 1;
                     }
@@ -2224,7 +2284,7 @@ impl EngramDiskTables {
             wait_ctx.set_l14(b14);
             return;
         }
-        let mut b1 = vec![0.0f32; count * 6144];
+        let mut b1 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
         let mut r0_reqs: Vec<(usize, u64)> = Vec::with_capacity(count * 24);
         let mut m0: Vec<u64> = Vec::new();
         let mut ms0: HashMap<u64, usize> = HashMap::new();
@@ -2246,12 +2306,12 @@ impl EngramDiskTables {
                 for h in 0..8 {
                     let p = self.primes[0][ng][h];
                     let row_id = (rolling.rem_euclid(p) + self.offsets[0][col]) as u64;
-                    let base = m * 6144 + col * 256;
+                    let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                     if let Some(cached) = self.row_cache.get(0u8, row_id) {
-                        dequant_engram_256(
+                        pack_engram_264(
                             cached, row_id, &self.files[0],
                             self.scale_base[0], self.ram_scales[0].as_ref(),
-                            &self.fp8_lut, &mut b1[base..base + 256],
+                            &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES],
                         );
                     } else {
                         r0_reqs.push((base, row_id));
@@ -2279,7 +2339,6 @@ impl EngramDiskTables {
         let sb1 = self.scale_base[1];
         let rs0 = self.ram_scales[0].as_ref();
         let rs1 = self.ram_scales[1].as_ref();
-        let lut = &self.fp8_lut;
         let token_map = &self.token_map;
         let pad_id = self.pad_id;
         let mult1 = &self.multipliers[1];
@@ -2293,9 +2352,10 @@ impl EngramDiskTables {
                 for (base, row_id) in r0_reqs {
                     let idx = ms0[&row_id];
                     if ok[idx] != 0 {
-                        dequant_engram_256(&raw[idx], row_id, f0, sb0, rs0, lut, &mut b1[base..base + 256]);
+                        pack_engram_264(&raw[idx], row_id, f0, sb0, rs0, &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                     } else {
-                        b1[base..base + 256].fill(0.0);
+                        b1[base..base + 256].fill(0);
+                        b1[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
                     }
                 }
                 wait_ctx.set_l1(b1);
@@ -2303,7 +2363,7 @@ impl EngramDiskTables {
             }));
 
             // Overlap L14 hash/cache lookup + SATA io_uring while L1 NVMe io_uring is already in flight!
-            let mut b14 = vec![0.0f32; count * 6144];
+            let mut b14 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             let mut r1_reqs: Vec<(usize, u64)> = Vec::with_capacity(count * 24);
             let mut m1: Vec<u64> = Vec::new();
             let mut ms1: HashMap<u64, usize> = HashMap::new();
@@ -2323,9 +2383,9 @@ impl EngramDiskTables {
                     for h in 0..8 {
                         let p = primes1[ng][h];
                         let row_id = (rolling.rem_euclid(p) + offsets1[col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(cached) = row_cache.get(1u8, row_id) {
-                            dequant_engram_256(cached, row_id, f1, sb1, rs1, lut, &mut b14[base..base + 256]);
+                            pack_engram_264(cached, row_id, f1, sb1, rs1, &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         } else {
                             r1_reqs.push((base, row_id));
                             if !ms1.contains_key(&row_id) {
@@ -2346,9 +2406,10 @@ impl EngramDiskTables {
                 for (base, row_id) in r1_reqs {
                     let idx = ms1[&row_id];
                     if ok[idx] != 0 {
-                        dequant_engram_256(&raw[idx], row_id, f1, sb1, rs1, lut, &mut b14[base..base + 256]);
+                        pack_engram_264(&raw[idx], row_id, f1, sb1, rs1, &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                     } else {
-                        b14[base..base + 256].fill(0.0);
+                        b14[base..base + 256].fill(0);
+                        b14[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
                     }
                 }
                 wait_ctx.set_l14(b14);
@@ -2368,7 +2429,7 @@ impl EngramDiskTables {
         }
     }
 
-    /// Parallel L1-First Overlapped Async Tree Fetch into `AsyncEngramWaitCtx`.
+    /// Parallel L1-First Overlapped Compact FP8+UE8M0 Async Tree Fetch into `AsyncEngramWaitCtx`.
     fn fetch_l1_l14_tree_parallel_async(
         &mut self,
         history: &[u32],
@@ -2379,7 +2440,7 @@ impl EngramDiskTables {
     ) {
         let count = tree_tokens.len();
         if let (Some(mm0), Some(mm1)) = (self.mmaps[0].as_ref(), self.mmaps[1].as_ref()) {
-            let mut b1 = vec![0.0f32; count * 6144];
+            let mut b1 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             for m in 0..count {
                 let mut comp_toks = [self.pad_id; 4];
                 let mut cur_node: i32 = m as i32;
@@ -2404,16 +2465,16 @@ impl EngramDiskTables {
                     rolling ^= comp_toks[ng + 1].wrapping_mul(mult[ng + 1]);
                     for h in 0..8 {
                         let row_id = (rolling.rem_euclid(self.primes[0][ng][h]) + self.offsets[0][col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(raw) = mm0.row_256(self.weight_base[0], row_id) {
-                            dequant_engram_256(raw, row_id, &self.files[0], self.scale_base[0], self.ram_scales[0].as_ref(), &self.fp8_lut, &mut b1[base..base + 256]);
+                            pack_engram_264(raw, row_id, &self.files[0], self.scale_base[0], self.ram_scales[0].as_ref(), &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         }
                         col += 1;
                     }
                 }
             }
             wait_ctx.set_l1(b1);
-            let mut b14 = vec![0.0f32; count * 6144];
+            let mut b14 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             for m in 0..count {
                 let mut comp_toks = [self.pad_id; 4];
                 let mut cur_node: i32 = m as i32;
@@ -2438,9 +2499,9 @@ impl EngramDiskTables {
                     rolling ^= comp_toks[ng + 1].wrapping_mul(mult[ng + 1]);
                     for h in 0..8 {
                         let row_id = (rolling.rem_euclid(self.primes[1][ng][h]) + self.offsets[1][col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(raw) = mm1.row_256(self.weight_base[1], row_id) {
-                            dequant_engram_256(raw, row_id, &self.files[1], self.scale_base[1], self.ram_scales[1].as_ref(), &self.fp8_lut, &mut b14[base..base + 256]);
+                            pack_engram_264(raw, row_id, &self.files[1], self.scale_base[1], self.ram_scales[1].as_ref(), &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         }
                         col += 1;
                     }
@@ -2449,7 +2510,7 @@ impl EngramDiskTables {
             wait_ctx.set_l14(b14);
             return;
         }
-        let mut b1 = vec![0.0f32; count * 6144];
+        let mut b1 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
         let mut r0_reqs: Vec<(usize, u64)> = Vec::with_capacity(count * 24);
         let mut m0: Vec<u64> = Vec::new();
         let mut ms0: HashMap<u64, usize> = HashMap::new();
@@ -2479,12 +2540,12 @@ impl EngramDiskTables {
                 for h in 0..8 {
                     let p = self.primes[0][ng][h];
                     let row_id = (rolling.rem_euclid(p) + self.offsets[0][col]) as u64;
-                    let base = m * 6144 + col * 256;
+                    let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                     if let Some(cached) = self.row_cache.get(0u8, row_id) {
-                        dequant_engram_256(
+                        pack_engram_264(
                             cached, row_id, &self.files[0],
                             self.scale_base[0], self.ram_scales[0].as_ref(),
-                            &self.fp8_lut, &mut b1[base..base + 256],
+                            &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES],
                         );
                     } else {
                         r0_reqs.push((base, row_id));
@@ -2512,7 +2573,6 @@ impl EngramDiskTables {
         let sb1 = self.scale_base[1];
         let rs0 = self.ram_scales[0].as_ref();
         let rs1 = self.ram_scales[1].as_ref();
-        let lut = &self.fp8_lut;
         let token_map = &self.token_map;
         let pad_id = self.pad_id;
         let mult1 = &self.multipliers[1];
@@ -2526,16 +2586,17 @@ impl EngramDiskTables {
                 for (base, row_id) in r0_reqs {
                     let idx = ms0[&row_id];
                     if ok[idx] != 0 {
-                        dequant_engram_256(&raw[idx], row_id, f0, sb0, rs0, lut, &mut b1[base..base + 256]);
+                        pack_engram_264(&raw[idx], row_id, f0, sb0, rs0, &mut b1[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                     } else {
-                        b1[base..base + 256].fill(0.0);
+                        b1[base..base + 256].fill(0);
+                        b1[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
                     }
                 }
                 wait_ctx.set_l1(b1);
                 (m0, raw, ok)
             }));
 
-            let mut b14 = vec![0.0f32; count * 6144];
+            let mut b14 = vec![0u8; count * KTV_ENGRAM_COMPACT_TOK_BYTES];
             let mut r1_reqs: Vec<(usize, u64)> = Vec::with_capacity(count * 24);
             let mut m1: Vec<u64> = Vec::new();
             let mut ms1: HashMap<u64, usize> = HashMap::new();
@@ -2563,9 +2624,9 @@ impl EngramDiskTables {
                     for h in 0..8 {
                         let p = primes1[ng][h];
                         let row_id = (rolling.rem_euclid(p) + offsets1[col]) as u64;
-                        let base = m * 6144 + col * 256;
+                        let base = m * KTV_ENGRAM_COMPACT_TOK_BYTES + col * KTV_ENGRAM_COMPACT_HEAD_BYTES;
                         if let Some(cached) = row_cache.get(1u8, row_id) {
-                            dequant_engram_256(cached, row_id, f1, sb1, rs1, lut, &mut b14[base..base + 256]);
+                            pack_engram_264(cached, row_id, f1, sb1, rs1, &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                         } else {
                             r1_reqs.push((base, row_id));
                             if !ms1.contains_key(&row_id) {
@@ -2586,9 +2647,10 @@ impl EngramDiskTables {
                 for (base, row_id) in r1_reqs {
                     let idx = ms1[&row_id];
                     if ok[idx] != 0 {
-                        dequant_engram_256(&raw[idx], row_id, f1, sb1, rs1, lut, &mut b14[base..base + 256]);
+                        pack_engram_264(&raw[idx], row_id, f1, sb1, rs1, &mut b14[base..base + KTV_ENGRAM_COMPACT_HEAD_BYTES]);
                     } else {
-                        b14[base..base + 256].fill(0.0);
+                        b14[base..base + 256].fill(0);
+                        b14[base + 256..base + KTV_ENGRAM_COMPACT_HEAD_BYTES].fill(0xFF);
                     }
                 }
                 wait_ctx.set_l14(b14);
@@ -2629,9 +2691,9 @@ impl Drop for EngramDiskTables {
 }
 
 struct AsyncEngramWaitCtx {
-    l1_state: std::sync::Mutex<Option<Vec<f32>>>,
+    l1_state: std::sync::Mutex<Option<Vec<u8>>>,
     l1_cv: std::sync::Condvar,
-    l14_state: std::sync::Mutex<Option<Vec<f32>>>,
+    l14_state: std::sync::Mutex<Option<Vec<u8>>>,
     l14_cv: std::sync::Condvar,
 }
 
@@ -2644,27 +2706,27 @@ impl AsyncEngramWaitCtx {
             l14_cv: std::sync::Condvar::new(),
         }
     }
-    fn set_l1(&self, buf: Vec<f32>) {
+    fn set_l1(&self, buf: Vec<u8>) {
         let mut g = self.l1_state.lock().unwrap();
         *g = Some(buf);
         self.l1_cv.notify_all();
     }
-    fn set_l14(&self, buf: Vec<f32>) {
+    fn set_l14(&self, buf: Vec<u8>) {
         let mut g = self.l14_state.lock().unwrap();
         *g = Some(buf);
         self.l14_cv.notify_all();
     }
 }
 
-extern "C" fn engram_async_wait_cb(
+extern "C" fn engram_compact_wait_cb(
     ctx_ptr: *mut c_void,
     layer: c_int,
     _tile_off: c_int,
     tile_len: c_int,
-    dst: *mut c_float,
+    dst: *mut u8,
 ) {
     let ctx = unsafe { &*(ctx_ptr as *const AsyncEngramWaitCtx) };
-    let need = (tile_len as usize) * 6144;
+    let need = (tile_len as usize) * KTV_ENGRAM_COMPACT_TOK_BYTES;
     if layer == 1 {
         let mut g = ctx.l1_state.lock().unwrap();
         while g.is_none() {
@@ -3609,8 +3671,10 @@ impl KtvLoadedRuntime {
                 .enumerate()
                 .filter(|(_, e)| matches!(e.tier, KvTier::Ram { .. }))
                 .min_by(|(_, a), (_, b)| {
-                    let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
-                    let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+                    let oa = matches!(&a.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let ob = matches!(&b.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let sa = retention_score_gdsf(a.last_used, now, a.hit_count, a.keys.len(), a.quality, oa);
+                    let sb = retention_score_gdsf(b.last_used, now, b.hit_count, b.keys.len(), b.quality, ob);
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i);
@@ -3683,20 +3747,78 @@ impl KtvLoadedRuntime {
         false
     }
 
-    /// Demote the lowest-value L1 VRAM COW family -> L2 DDR5 RAM (Anti-WAF coalesced, never destroying
-    /// unique repo KV, and freeing 100% of that repo's shared physical GDDR7 pages in one shot!).
+    /// KTV v9.31 Zero-Cost Single-Chain L1 Ancestor Compaction:
+    /// Unpins one redundant non-branching intermediate L1 COW pin (`hit_count <= 1`) whose strictly longer
+    /// L1 descendants all lie on a single linear chain (never a fork/shared system prompt), reclaiming
+    /// 5 MiB `d_win_kv` VRAM + 1 L1 pin slot with 0 MLA pages lost and 0 PCIe D2H / L2/L3 bloat!
+    fn compact_single_child_l1_ancestors(&mut self) -> bool {
+        let mut best: Option<(usize, u64)> = None;
+        for (i, anc) in self.radix_cache.iter().enumerate() {
+            if !matches!(anc.tier, KvTier::VramCow(_)) || anc.is_stride_checkpoint || anc.hit_count > 1 {
+                continue;
+            }
+            let mut longest: Option<usize> = None;
+            let mut desc_indices: Vec<usize> = Vec::new();
+            for (j, e) in self.radix_cache.iter().enumerate() {
+                if j == i
+                    || !matches!(e.tier, KvTier::VramCow(_))
+                    || e.is_stride_checkpoint
+                    || e.lora_scale_bits != anc.lora_scale_bits
+                    || e.head_digest != anc.head_digest
+                    || e.keys.len() <= anc.keys.len()
+                {
+                    continue;
+                }
+                if e.keys.starts_with(&anc.keys) {
+                    desc_indices.push(j);
+                    if longest.map_or(true, |l| e.keys.len() > self.radix_cache[l].keys.len()) {
+                        longest = Some(j);
+                    }
+                }
+            }
+            let Some(longest_idx) = longest else { continue };
+            let longest_keys = &self.radix_cache[longest_idx].keys;
+            let is_linear_chain = desc_indices
+                .iter()
+                .all(|&j| longest_keys.starts_with(&self.radix_cache[j].keys));
+            if is_linear_chain && best.map_or(true, |(_, lu)| anc.last_used < lu) {
+                best = Some((i, anc.last_used));
+            }
+        }
+        if let Some((idx, _)) = best {
+            if let KvTier::VramCow(pid) = self.radix_cache[idx].tier {
+                unsafe { ktv_rt_cow_unpin_prefix(self.handle, pid as c_int) };
+            }
+            self.radix_cache.remove(idx);
+            return true;
+        }
+        false
+    }
+
+    /// Demote the lowest-value L1 VRAM COW family -> L2 DDR5 RAM (Anti-WAF coalesced, offload-aware GDSF,
+    /// freeing 100% of that repo's shared physical GDDR7 pages in one shot!).
     fn demote_one_l1_to_l2(&mut self) -> bool {
         const SIBLING_GAP: usize = 2048;
         let now = self.radix_clock;
+        // KTV v9.31 Offload-Aware GDSF: L1 entries with an L2/L3 sibling have 0.35x miss cost & 4x cross-request reuse boost.
+        let l1_offloaded: Vec<bool> = self
+            .radix_cache
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                matches!(e.tier, KvTier::VramCow(_))
+                    && self.has_near_persisted_sibling(e.lora_scale_bits, &e.keys, Some(i))
+            })
+            .collect();
         // Prefer evicting the lowest-value non-checkpoint anchor first so active repos keep their 64K checkpoints!
         let victim = self
             .radix_cache
             .iter()
             .enumerate()
             .filter(|(_, e)| matches!(e.tier, KvTier::VramCow(_)) && !e.is_stride_checkpoint)
-            .min_by(|(_, a), (_, b)| {
-                let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
-                let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+            .min_by(|(ia, a), (ib, b)| {
+                let sa = retention_score_gdsf(a.last_used, now, a.hit_count, a.keys.len(), a.quality, l1_offloaded[*ia]);
+                let sb = retention_score_gdsf(b.last_used, now, b.hit_count, b.keys.len(), b.quality, l1_offloaded[*ib]);
                 sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
             })
             .or_else(|| {
@@ -3704,9 +3826,9 @@ impl KtvLoadedRuntime {
                     .iter()
                     .enumerate()
                     .filter(|(_, e)| matches!(e.tier, KvTier::VramCow(_)))
-                    .min_by(|(_, a), (_, b)| {
-                        let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
-                        let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+                    .min_by(|(ia, a), (ib, b)| {
+                        let sa = retention_score_gdsf(a.last_used, now, a.hit_count, a.keys.len(), a.quality, l1_offloaded[*ia]);
+                        let sb = retention_score_gdsf(b.last_used, now, b.hit_count, b.keys.len(), b.quality, l1_offloaded[*ib]);
                         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                     })
             })
@@ -3857,8 +3979,10 @@ impl KtvLoadedRuntime {
                 .enumerate()
                 .filter(|(_, e)| matches!(e.tier, KvTier::Ram { .. }))
                 .min_by(|(_, a), (_, b)| {
-                    let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
-                    let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+                    let oa = matches!(&a.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let ob = matches!(&b.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let sa = retention_score_gdsf(a.last_used, now, a.hit_count, a.keys.len(), a.quality, oa);
+                    let sb = retention_score_gdsf(b.last_used, now, b.hit_count, b.keys.len(), b.quality, ob);
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i);
@@ -3909,8 +4033,10 @@ impl KtvLoadedRuntime {
                 .enumerate()
                 .filter(|(_, e)| matches!(e.tier, KvTier::Nvme { .. }))
                 .min_by(|(_, a), (_, b)| {
-                    let sa = retention_score(a.last_used, now, a.hit_count, a.keys.len(), a.quality);
-                    let sb = retention_score(b.last_used, now, b.hit_count, b.keys.len(), b.quality);
+                    let oa = matches!(&a.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let ob = matches!(&b.tier, KvTier::Ram { nvme_mirror: Some(_), .. });
+                    let sa = retention_score_gdsf(a.last_used, now, a.hit_count, a.keys.len(), a.quality, oa);
+                    let sb = retention_score_gdsf(b.last_used, now, b.hit_count, b.keys.len(), b.quality, ob);
                     sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .map(|(i, _)| i);
@@ -4240,6 +4366,9 @@ impl KtvLoadedRuntime {
         // Shared pages across 64K/128K/192K checkpoints + Dual-Anchor are counted ONCE, preventing false self-eviction!
         if self.kv_pool_free_tokens() >= 262_144 && (max_cow_pages == 0 || need_pages <= max_cow_pages) {
             while self.radix_cache.iter().filter(|e| matches!(e.tier, KvTier::VramCow(_))).count() >= TIER_L1_MAX_PINS {
+                if self.compact_single_child_l1_ancestors() {
+                    continue;
+                }
                 if !self.demote_one_l1_to_l2() {
                     break;
                 }
@@ -5412,9 +5541,9 @@ impl KtvLoadedRuntime {
                         eng.fetch_l1_l14_tree_parallel_async(history, cur_pos, tt_ref, tp_ref, wait_ctx_ref);
                     });
                     unsafe {
-                        ktv_rt_set_engram_async_cb(
+                        ktv_rt_set_engram_compact_cb(
                             handle_ptr,
-                            Some(engram_async_wait_cb),
+                            Some(engram_compact_wait_cb),
                             (wait_ctx_ref as *const AsyncEngramWaitCtx) as *mut c_void,
                         );
                         rc_inner = ktv_rt_slot_forward_tree(
@@ -5434,7 +5563,7 @@ impl KtvLoadedRuntime {
                             &mut accepted_cnt,
                             &mut stats,
                         );
-                        ktv_rt_set_engram_async_cb(handle_ptr, None, std::ptr::null_mut());
+                        ktv_rt_set_engram_compact_cb(handle_ptr, None, std::ptr::null_mut());
                     }
                 });
                 rc_inner
@@ -5487,9 +5616,9 @@ impl KtvLoadedRuntime {
                         eng.fetch_l1_l14_parallel_async(temp_hist_ref, cur_pos, m, wait_ctx_ref);
                     });
                     unsafe {
-                        ktv_rt_set_engram_async_cb(
+                        ktv_rt_set_engram_compact_cb(
                             handle_ptr,
-                            Some(engram_async_wait_cb),
+                            Some(engram_compact_wait_cb),
                             (wait_ctx_ref as *const AsyncEngramWaitCtx) as *mut c_void,
                         );
                         rc_inner = ktv_rt_slot_forward_batch(
@@ -5509,7 +5638,7 @@ impl KtvLoadedRuntime {
                             &mut accepted_cnt,
                             &mut stats,
                         );
-                        ktv_rt_set_engram_async_cb(handle_ptr, None, std::ptr::null_mut());
+                        ktv_rt_set_engram_compact_cb(handle_ptr, None, std::ptr::null_mut());
                     }
                 });
                 rc_inner
@@ -5567,9 +5696,9 @@ impl KtvLoadedRuntime {
                         eng.fetch_l1_l14_parallel_async(temp_hist_ref, cur_pos, 1, wait_ctx_ref);
                     });
                     unsafe {
-                        ktv_rt_set_engram_async_cb(
+                        ktv_rt_set_engram_compact_cb(
                             handle_ptr,
-                            Some(engram_async_wait_cb),
+                            Some(engram_compact_wait_cb),
                             (wait_ctx_ref as *const AsyncEngramWaitCtx) as *mut c_void,
                         );
                         rc_inner = ktv_rt_slot_forward_batch(
@@ -5589,7 +5718,7 @@ impl KtvLoadedRuntime {
                             std::ptr::null_mut(),
                             &mut stats,
                         );
-                        ktv_rt_set_engram_async_cb(handle_ptr, None, std::ptr::null_mut());
+                        ktv_rt_set_engram_compact_cb(handle_ptr, None, std::ptr::null_mut());
                     }
                 });
                 rc_inner
@@ -5726,9 +5855,9 @@ impl KtvLoadedRuntime {
                     wait_ctx_ref.set_l14(b14);
                 });
                 unsafe {
-                    ktv_rt_set_engram_async_cb(
+                    ktv_rt_set_engram_compact_cb(
                         handle_ptr,
-                        Some(engram_async_wait_cb),
+                        Some(engram_compact_wait_cb),
                         (wait_ctx_ref as *const AsyncEngramWaitCtx) as *mut c_void,
                     );
                     rc_inner = ktv_rt_decode_multi_slot_spec(
@@ -5753,7 +5882,7 @@ impl KtvLoadedRuntime {
                         out_acc.as_mut_ptr(),
                         &mut stats,
                     );
-                    ktv_rt_set_engram_async_cb(handle_ptr, None, std::ptr::null_mut());
+                    ktv_rt_set_engram_compact_cb(handle_ptr, None, std::ptr::null_mut());
                 }
             });
             rc_inner
@@ -6025,6 +6154,34 @@ impl KtvLoadedRuntime {
                 _ => {
                     let _ = ktv_rt_set_spec_vocab_masks(self.handle, std::ptr::null(), 0);
                 }
+            }
+        }
+    }
+
+    /// KTV v9.31: Per-Row Multi-Slot Speculative Grammar Vocab Bitmasks (unlocks C>=2 JSON/Schema SpecDec!).
+    pub fn set_ms_spec_vocab_masks(&mut self, rows: &[(usize, Vec<u32>)]) {
+        unsafe {
+            if rows.is_empty() {
+                let _ = ktv_rt_set_ms_spec_vocab_masks(self.handle, std::ptr::null(), std::ptr::null(), 0);
+                return;
+            }
+            let mut row_indices: Vec<c_int> = Vec::with_capacity(rows.len());
+            let mut flat: Vec<u32> = Vec::with_capacity(rows.len() * 4096);
+            for (ridx, mask) in rows {
+                if mask.len() >= 4096 {
+                    row_indices.push(*ridx as c_int);
+                    flat.extend_from_slice(&mask[..4096]);
+                }
+            }
+            if row_indices.is_empty() {
+                let _ = ktv_rt_set_ms_spec_vocab_masks(self.handle, std::ptr::null(), std::ptr::null(), 0);
+            } else {
+                let _ = ktv_rt_set_ms_spec_vocab_masks(
+                    self.handle,
+                    row_indices.as_ptr(),
+                    flat.as_ptr(),
+                    row_indices.len() as c_int,
+                );
             }
         }
     }

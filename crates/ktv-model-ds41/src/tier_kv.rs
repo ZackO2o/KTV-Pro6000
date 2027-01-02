@@ -353,11 +353,28 @@ pub fn compute_lora_gram_fro_norm(
 
 /// Value-aware retention score for L1/L2/L3 eviction (higher = keep hotter).
 pub fn retention_score(last_used: u64, now_clock: u64, hit_count: u32, prefix_len: usize, quality: f32) -> f64 {
+    retention_score_gdsf(last_used, now_clock, hit_count, prefix_len, quality, false)
+}
+
+/// KTV v9.31 Offload-Aware GDSF Retention Score:
+/// - Cross-request reused prefixes (`hit_count >= 2`) earn a 4x scan-resistance boost over one-shot prefixes (`1x`).
+/// - Entries already safely mirrored to L2/L3 (`is_offloaded = true`) discount their VRAM miss cost by 0.35x so
+///   VRAM pressure yields already-backed cold sessions ahead of un-offloaded live work.
+pub fn retention_score_gdsf(
+    last_used: u64,
+    now_clock: u64,
+    hit_count: u32,
+    prefix_len: usize,
+    quality: f32,
+    is_offloaded: bool,
+) -> f64 {
     let age = now_clock.saturating_sub(last_used) as f64;
     let recency = 1.0 / (1.0 + 0.15 * age);
-    let freq_boost = 1.0 + 0.5 * (hit_count.min(32) as f64);
+    let reuse_mult = if hit_count >= 2 { 4.0 } else { 1.0 };
+    let freq_boost = reuse_mult * (1.0 + 0.25 * (hit_count.min(32) as f64));
     let len_weight = ((prefix_len.max(64) as f64).log2()).max(6.0);
-    recency * freq_boost * len_weight * (quality as f64)
+    let offload_discount = if is_offloaded { 0.35 } else { 1.0 };
+    recency * freq_boost * len_weight * (quality as f64) * offload_discount
 }
 
 pub struct RecoveredL3Entry {
@@ -468,6 +485,12 @@ impl NvmeKvStore {
         let _ = std::thread::Builder::new()
             .name("ktv-tierkv-io".to_string())
             .spawn(move || {
+                // KTV v9.31: Lower background NVMe writer priority so SHA-256 + disk flush never preempts GPU launch!
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    extern "C" { fn nice(inc: std::os::raw::c_int) -> std::os::raw::c_int; }
+                    let _ = nice(10);
+                }
                 while let Ok(job) = rx.recv() {
                     let payload_sha = Sha256::digest(&job.payload);
                     let hdr_prefix = build_header_prefix(
@@ -670,5 +693,20 @@ impl NvmeKvStore {
         if self.unlink_tx.try_send(p_tmp.clone()).is_err() {
             let _ = fs::remove_file(&p_tmp);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v931_retention_score_gdsf_reuse_and_offload_discount() {
+        let base_single = retention_score_gdsf(100, 100, 1, 65_536, 1.0, false);
+        let reused = retention_score_gdsf(100, 100, 2, 65_536, 1.0, false);
+        let offloaded = retention_score_gdsf(100, 100, 1, 65_536, 1.0, true);
+        assert!(reused > base_single * 3.5, "cross-request reuse (hit>=2) must receive ~4x GDSF boost: single={base_single} reused={reused}");
+        assert!(offloaded < base_single * 0.40, "offloaded L2/L3 entry must receive 0.35x miss-cost discount: single={base_single} offloaded={offloaded}");
+        assert!((retention_score(100, 100, 1, 65_536, 1.0) - base_single).abs() < 1e-9);
     }
 }
