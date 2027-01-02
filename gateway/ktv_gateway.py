@@ -45,7 +45,7 @@ AUTO_USER_PREFIXES = (
     "<time-context", "[time-context", "[当前时间",
     "<system-reminder", "<system_reminder", "<environment_details",
     "<context", "<reminder", "<attached_files", "<ide_", "<user_info",
-    "[system ", "[auto",
+    "[system ", "[auto", "[上下文注入", "[repeat-tool-reminder", "<repeat-tool-reminder",
 )
 ROTATING_IMG_RE = re.compile(r"(?i)\b([a-z_-]{2,16})[-_]?\d{3,8}\.(png|jpe?g|webp|log)\b")
 SECRET_RE = re.compile(r"(?i)(Bearer\s+[A-Za-z0-9._\-+/=]{8,}|sk-[A-Za-z0-9_\-]{12,}|eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,})")
@@ -582,17 +582,19 @@ def _extract_user_text(content) -> str:
 
 def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> str:
     """
-    KTV CrossTurnLoopGuard v4 (2-Stage Escalation + Verbatim/Near-Verbatim Prose & Command Loop Catcher):
+    KTV CrossTurnLoopGuard v4.1 (Early Pivot + Cross-Tool Verbatim Prose + 2-Stage Escalation):
     - Walks trailing tool-call turns transparently across automated client reminders.
     - Catches exact loops, numeric & alphanumeric/alphabetic suffix counters (`recheck49->50`, `probe62222ai->aj`),
       random temp-file mutations (>=92% O(L) similarity on >=120-char commands with identical paging & stagnant output),
-      and verbatim/near-verbatim repeated assistant prose (>=24 chars, same tool & paging, EVEN when command wording
-      or log timestamps vary slightly across turns!).
-    - Stage 1 SOFT Pivot (prose streak >=3, or p=1 >=4 stagnant / >=5 near-dup, or p=2..4 >=3*p stagnant):
-      Appends explicit Anti-Repeat / Pivot Notice + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
+      and verbatim/near-verbatim repeated assistant prose (>=24 chars, EVEN across tool switches like `cua_run_code->pwsh`,
+      when paging has not advanced!).
+    - Stage 0 EARLY Pivot (`same_prose_n >= 2` AND `same_tail_n >= 2` — 2 consecutive identical prose + identical tool call):
+      Non-blocking Anti-Repeat Pivot + exploration boost (`T>=0.75`, `presence_penalty>=0.5`, tools STAY ON).
+    - Stage 1 SOFT Pivot (prose streak >=3 even across tool switches, or p=1 >=4 stagnant / >=5 near-dup, or p=2..4 >=3*p stagnant):
+      Appends explicit Anti-Repeat / Pivot Notice + boosts exploration (`temperature>=0.75`, `presence_penalty>=0.5`).
     - Stage 2 HARD Circuit-Breaker (prose streak >=4, or p=1 >=6 stagnant / near-dup, or >=7 repeated, or p=2..4 >=4*p):
       Forces `tool_choice="none"` (KV-cache-preserving via v9.15!) to guarantee clean loop termination.
-    - Changing paging keys, short (<24-char) narrations, distinct tool names, or varied narrations NEVER false-trigger!
+    - Changing paging keys, short (<24-char) narrations, or varied narrations NEVER false-trigger!
     """
     turns: list[tuple[str, str, str, tuple[str, ...], str, str]] = []
     pending_tool_outs: list[str] = []
@@ -635,7 +637,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 continue
             break
 
-    if len(turns) < 3:
+    if len(turns) < 2:
         return ""
     turns.reverse()
     skels = [t[0] for t in turns]
@@ -661,7 +663,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         else:
             break
 
-    # Near-duplicate command streak & independent verbatim/near-verbatim prose parroting streak
+    # Near-duplicate command streak (same tool & paging) & decoupled verbatim/near-verbatim prose streak (cross-tool!)
     same_near_n = 1
     same_prose_n = 1
     last_sc = skels_cnt[-1]
@@ -672,21 +674,25 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
     near_alive = True
     prose_alive = len(last_prose) >= 24
     for i in range(len(turns) - 2, -1, -1):
-        if names_l[i] != last_names or paging_l[i] != last_paging:
-            break
+        same_tool_and_page = names_l[i] == last_names and paging_l[i] == last_paging
+        if not same_tool_and_page:
+            near_alive = False
         if prose_alive:
-            pi = prose_l[i]
-            if pi == last_prose or (
-                len(last_prose) >= 36
-                and len(pi) >= 36
-                and (
-                    _common_affix_similarity(pi, last_prose) >= 0.90
-                    or difflib.SequenceMatcher(None, pi, last_prose).quick_ratio() >= 0.90
-                )
-            ):
-                same_prose_n += 1
-            else:
+            if paging_l[i] != last_paging and (paging_l[i] or last_paging):
                 prose_alive = False
+            else:
+                pi = prose_l[i]
+                if pi == last_prose or (
+                    len(last_prose) >= 36
+                    and len(pi) >= 36
+                    and (
+                        _common_affix_similarity(pi, last_prose) >= 0.90
+                        or difflib.SequenceMatcher(None, pi, last_prose).quick_ratio() >= 0.90
+                    )
+                ):
+                    same_prose_n += 1
+                else:
+                    prose_alive = False
         if near_alive:
             cur_sc = skels_cnt[i]
             matched = cur_sc == last_sc
@@ -745,8 +751,8 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 if detected_p:
                     break
 
-    # Independent verbatim/near-verbatim assistant prose parroting catcher (catches 450K induction-head copy loops
-    # even when command wording or log timestamps drift slightly each turn!)
+    # Independent verbatim/near-verbatim assistant prose parroting catcher (including cross-tool prose parroting
+    # and early Turn-2 exact prose+tool double-repeat pivot!)
     prose_triggered = False
     if same_prose_n >= 3:
         prose_hard = same_prose_n >= 4
@@ -757,6 +763,13 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
             detected_tag = f"lg=prose{'_HARD' if hard_break else '_SOFT'}(n={same_prose_n})"
         elif detected_p:
             prose_triggered = True
+    elif same_prose_n >= 2 and same_tail_n >= 2:
+        # 2 consecutive 100% identical >=24-char prose + 100% identical tool call & args (same paging):
+        # fire non-blocking Early Pivot BEFORE Turn 3 repeats!
+        if not detected_p:
+            detected_p = 1
+            prose_triggered = True
+            detected_tag = f"lg=prose_EARLY(n={same_prose_n})"
 
     if not detected_p:
         return ""
@@ -766,7 +779,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         if prose_triggered:
             hint = (
                 f"\n[System Loop Circuit-Breaker: You repeated nearly identical assistant text ({same_prose_n} consecutive turns) "
-                f"while calling the same tool. Tool execution is paused for this turn. Do NOT copy your previous sentence; "
+                f"while calling tools. Tool execution is paused for this turn. Do NOT copy your previous sentence; "
                 f"read the latest tool output above, state the concrete new facts or exact error observed, and give the user a direct summary.]"
             )
         else:
@@ -784,8 +797,8 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 payload["presence_penalty"] = 0.5
         if prose_triggered:
             hint = (
-                f"\n[System Anti-Repeat Pivot: You have repeated the exact same narration text {same_prose_n} consecutive turns "
-                f"while calling the same tool. Do NOT copy your previous message verbatim. Inspect the latest tool output above, "
+                f"\n[System Anti-Repeat Pivot: You have repeated the exact same narration text {same_prose_n} consecutive turns. "
+                f"Do NOT copy your previous message verbatim. Inspect the latest tool output above, "
                 f"state what specific new evidence/error you see, and either run a genuinely different action or stop and report to the user.]"
             )
         else:

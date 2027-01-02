@@ -4652,6 +4652,7 @@ struct KtvStreamDeltaParser {
     tool_end_tag: &'static str,
     pending: String,
     tool_buf: String,
+    held_pre_tool_nl: String,
     emitted_tools: usize,
 }
 
@@ -4673,6 +4674,7 @@ impl KtvStreamDeltaParser {
             tool_end_tag: "",
             pending: String::new(),
             tool_buf: String::new(),
+            held_pre_tool_nl: String::new(),
             emitted_tools: 0,
         }
     }
@@ -4939,8 +4941,17 @@ impl KtvStreamDeltaParser {
                             blk.len(), self.tool_end_tag, self.offered_tools.len(), head, tail
                         );
                     }
-                    if !rem.is_empty() {
+                    if calls.is_empty() && !rem.is_empty() {
+                        let pre_nl = std::mem::take(&mut self.held_pre_tool_nl);
+                        if !pre_nl.is_empty() {
+                            out.push(StreamDelta::Content(pre_nl));
+                        }
                         out.push(StreamDelta::Content(rem));
+                    } else {
+                        self.held_pre_tool_nl.clear();
+                        if !rem.is_empty() {
+                            out.push(StreamDelta::Content(rem));
+                        }
                     }
                     for (name, arguments) in calls {
                         let index = self.emitted_tools;
@@ -4965,6 +4976,7 @@ impl KtvStreamDeltaParser {
                         let (rem, calls) = extract_dsml_tool_calls_ex(&blk, &self.offered_tools, true);
                         recovered_n = calls.len();
                         if !calls.is_empty() {
+                            self.held_pre_tool_nl.clear();
                             if !rem.is_empty() { out.push(StreamDelta::Content(rem)); }
                             for (name, arguments) in calls {
                                 let index = self.emitted_tools;
@@ -4972,8 +4984,14 @@ impl KtvStreamDeltaParser {
                                 out.push(StreamDelta::ToolCall { index, name, arguments });
                             }
                         } else if !rem.is_empty() {
+                            let pre_nl = std::mem::take(&mut self.held_pre_tool_nl);
+                            if !pre_nl.is_empty() { out.push(StreamDelta::Content(pre_nl)); }
                             out.push(StreamDelta::Content(rem));
+                        } else {
+                            self.held_pre_tool_nl.clear();
                         }
+                    } else {
+                        self.held_pre_tool_nl.clear();
                     }
                     if recovered_n == 0 && !blk.is_empty() {
                         let head: String = blk.chars().take(80).collect();
@@ -5027,8 +5045,13 @@ impl KtvStreamDeltaParser {
                     2 | 3 | 5 => {
                         if best_pos > 0 {
                             let before: String = self.pending.drain(..best_pos).collect();
-                            if !(self.emitted_tools > 0 && before.trim().is_empty()) {
-                                out.push(StreamDelta::Content(before));
+                            let trimmed = before.trim_end_matches(|c| c == '\n' || c == '\r');
+                            let trail_nl = &before[trimmed.len()..];
+                            if !trimmed.is_empty() && !(self.emitted_tools > 0 && trimmed.trim().is_empty()) {
+                                out.push(StreamDelta::Content(trimmed.to_string()));
+                            }
+                            if !trail_nl.is_empty() && self.emitted_tools == 0 {
+                                self.held_pre_tool_nl.push_str(trail_nl);
                             }
                         }
                         self.in_tool_block = true;
@@ -5063,7 +5086,13 @@ impl KtvStreamDeltaParser {
                     }
                 } else {
                     let hold = Self::dsml_or_tc_trailing_hold(&self.pending).max(Self::suffix_prefix_hold(&self.pending, &["```"]));
-                    let emit_len = self.pending.len().saturating_sub(hold);
+                    let mut emit_len = self.pending.len().saturating_sub(hold);
+                    // KTV v9.25: Hold trailing \r/\n directly before a potential DSML/<tool_call> tag so streaming
+                    // tool turns NEVER leak separator blank lines into assistant.content (prevents +2 \n/turn snowball!).
+                    // If normal text or a code fence follows, the held newlines flush verbatim on the very next token.
+                    while emit_len > 0 && matches!(self.pending.as_bytes()[emit_len - 1], b'\n' | b'\r') {
+                        emit_len -= 1;
+                    }
                     if emit_len > 0 {
                         let safe: String = self.pending.drain(..emit_len).collect();
                         if !(self.emitted_tools > 0 && safe.trim().is_empty()) {
@@ -5340,6 +5369,8 @@ fn parse_message_content(obj: &str, images: &mut Vec<Vec<u8>>, bad_request: &mut
         }
     }
     if !anthropic_tool_invokes.is_empty() {
+        let tlen = out.trim_end_matches(|c| c == '\n' || c == '\r').len();
+        out.truncate(tlen);
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -5653,6 +5684,8 @@ fn parse_chat_request(body: &str) -> ChatReq {
                             content = strip_think_tags(&content);
                         }
                         if let Some(dsml) = serialize_openai_tool_calls(obj) {
+                            let tlen = content.trim_end_matches(|c| c == '\n' || c == '\r').len();
+                            content.truncate(tlen);
                             if !content.is_empty() {
                                 content.push_str("\n\n");
                             }
@@ -5943,6 +5976,8 @@ fn parse_responses_request(body: &str) -> ChatReq {
                                 content = strip_think_tags(&content);
                             }
                             if let Some(dsml) = serialize_openai_tool_calls(obj) {
+                                let tlen = content.trim_end_matches(|c| c == '\n' || c == '\r').len();
+                                content.truncate(tlen);
                                 if !content.is_empty() { content.push_str("\n\n"); }
                                 content.push_str(&dsml);
                             }
@@ -6449,7 +6484,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.24","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.25","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -8297,5 +8332,85 @@ mod wave12k_dsml_tests {
 
         let normal: Vec<u32> = (0..120).map(|i| (i * 7 + 3) % 50).collect();
         assert!(!detect_short_period_token_loop(&normal, 24));
+    }
+
+    #[test]
+    fn test_v925_no_trailing_newline_snowball_in_tools() {
+        // 1. Input normalization: 62 trailing \n on historical assistant.content + tool_calls collapses
+        //    idempotently to EXACTLY one "\n\n" separator before <｜DSML｜ calls> (chat, responses, anthropic).
+        let nls = "\\n".repeat(62);
+        let chat_body = format!(
+            r#"{{"messages":[{{"role":"assistant","content":"检查状态。{nls}","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"pwsh","arguments":"{{\"command\":\"ls\"}}"}}}}]}}]}}"#
+        );
+        let req = parse_chat_request(&chat_body);
+        let asst_chat = &req.messages.iter().find(|(r, _)| r == "assistant").expect("assistant msg").1;
+        assert!(asst_chat.starts_with("检查状态。\n\n<｜DSML｜ calls>"), "got {asst_chat:?}");
+        assert!(!asst_chat.contains("\n\n\n"), "must never snowball >2 newlines");
+
+        let resp_body = format!(
+            r#"{{"input":[{{"role":"assistant","content":"检查状态。{nls}","tool_calls":[{{"id":"c1","type":"function","function":{{"name":"pwsh","arguments":"{{\"command\":\"ls\"}}"}}}}]}}]}}"#
+        );
+        let rreq = parse_responses_request(&resp_body);
+        let asst_resp = &rreq.messages.iter().find(|(r, _)| r == "assistant").expect("assistant msg").1;
+        assert!(asst_resp.starts_with("检查状态。\n\n<｜DSML｜ calls>"), "got {asst_resp:?}");
+        assert!(!asst_resp.contains("\n\n\n"));
+
+        let anth_body = format!(
+            r#"{{"messages":[{{"role":"assistant","content":[{{"type":"text","text":"检查状态。{nls}"}},{{"type":"tool_use","id":"t1","name":"pwsh","input":{{"command":"ls"}}}}]}}]}}"#
+        );
+        let areq = parse_anthropic_request(&anth_body);
+        let asst_anth = &areq.messages.iter().find(|(r, _)| r == "assistant").expect("assistant msg").1;
+        assert!(asst_anth.starts_with("检查状态。\n\n<｜DSML｜ calls>"), "got {asst_anth:?}");
+        assert!(!asst_anth.contains("\n\n\n"));
+
+        // 2. Streaming output side (Linux): zero trailing newlines leaked before DSML tool call,
+        //    while normal paragraph breaks, code fences, and quoted unoffered DSML preserve exact \n\n!
+        #[cfg(target_os = "linux")]
+        {
+            let offered = vec!["pwsh".to_string()];
+            let mut p = KtvStreamDeltaParser::new(false, true, false, offered.clone());
+            let mut text = String::new();
+            let mut tcs = Vec::new();
+            for chunk in [
+                "第一段。",
+                "\n\n",
+                "第二段。",
+                "\n\n\n\n\n\n",
+                "<｜DSML｜ ",
+                "calls>\n<｜DSML｜ invoke name=\"pwsh\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">id</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+                "\n\n",
+            ] {
+                for d in p.push(chunk) {
+                    match d {
+                        StreamDelta::Content(c) => text.push_str(&c),
+                        StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                        StreamDelta::Reasoning(_) => {}
+                    }
+                }
+            }
+            for d in p.finish_with_length(false) {
+                match d {
+                    StreamDelta::Content(c) => text.push_str(&c),
+                    StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                    StreamDelta::Reasoning(_) => {}
+                }
+            }
+            assert_eq!(text, "第一段。\n\n第二段。", "must preserve paragraph \\n\\n and strip pre-tool trailing newlines");
+            assert_eq!(tcs.len(), 1);
+            assert_eq!(tcs[0].0, "pwsh");
+
+            // Quoted unoffered DSML example still preserves its preceding \n\n verbatim
+            let mut p2 = KtvStreamDeltaParser::new(false, true, false, offered);
+            let mut text2 = String::new();
+            for chunk in ["示例：", "\n\n", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"fake_tool\"/>\n</｜DSML｜ calls>"] {
+                for d in p2.push(chunk) {
+                    if let StreamDelta::Content(c) = d { text2.push_str(&c); }
+                }
+            }
+            for d in p2.finish_with_length(false) {
+                if let StreamDelta::Content(c) = d { text2.push_str(&c); }
+            }
+            assert!(text2.starts_with("示例：\n\n<｜DSML｜ calls>"), "quoted DSML must keep \\n\\n: {text2:?}");
+        }
     }
 }
