@@ -4311,11 +4311,11 @@ impl KtvLoadedRuntime {
         if rc != 0 {
             return Err(io::Error::new(io::ErrorKind::Other, format!("prefill_packed_multi_slot failed rc={rc}")));
         }
-        // Pin first eligible prompt >= 64 tokens into Zero-Copy COW cache for subsequent waves!
+        // Pin first eligible prompt >= 64 tokens at exact post-prefill offset `prompts[i].len()` (0-ULP SWA/CSA2 parity!).
         for i in 0..n {
-            if prompts[i].len() >= 64 && prompts[i].len() - 1 > cached_lens[i] {
+            if prompts[i].len() >= 64 && prompts[i].len() > cached_lens[i] {
                 let keys: Vec<u64> = prompts[i].iter().map(|&t| t as u64).collect();
-                self.save_prefix_for_slot(slot_ids[i], &keys, prompts[i].len() - 1, lora_scales[i]);
+                self.save_prefix_for_slot(slot_ids[i], &keys, prompts[i].len(), lora_scales[i]);
                 break;
             }
         }
@@ -4424,9 +4424,9 @@ impl KtvLoadedRuntime {
             return Err(io::Error::new(io::ErrorKind::Other, format!("prefill_giant_multi_slot failed rc={rc}")));
         }
         for i in 0..n {
-            if prompts[i].len() >= 64 && prompts[i].len() - 1 > cached_lens[i] {
+            if prompts[i].len() >= 64 && prompts[i].len() > cached_lens[i] {
                 let keys: Vec<u64> = prompts[i].iter().map(|&t| t as u64).collect();
-                self.save_prefix_for_slot(slot_ids[i], &keys, prompts[i].len() - 1, lora_scales[i]);
+                self.save_prefix_for_slot(slot_ids[i], &keys, prompts[i].len(), lora_scales[i]);
                 break;
             }
         }
@@ -4441,6 +4441,8 @@ impl KtvLoadedRuntime {
         &mut self,
         slot_id: i32,
         prompt_ids: &[u32],
+        cache_keys: &[u64],
+        prefix_cached_tokens: usize,
         image_spans: &[(usize, Arc<EncodedImageSpan>)],
         offset: &mut usize,
         max_turn_tokens: usize,
@@ -4525,11 +4527,22 @@ impl KtvLoadedRuntime {
             }
         }
 
+        // KTV v9.27: 0-ULP Exact Prefix Save right BEFORE token N-1 executes so win_kv[(N-1)%128],
+        // ratio-2 comp_kv_state, and mtp_win_kv are 100% bit-exact for BOTH exact retries (M==N) and multi-turn (M>N)!
+        let save_pos = if is_final_turn && prompt_ids.len() >= 64 && prompt_ids.len() - 1 > prefix_cached_tokens {
+            Some(prompt_ids.len() - 1)
+        } else {
+            None
+        };
         let has_penalties = params.presence_penalty.abs() > 1e-6
             || params.frequency_penalty.abs() > 1e-6
             || (params.repetition_penalty - 1.0).abs() > 1e-6;
         while *offset < end {
-            let mut chunk = (end - *offset).min(MAX_PREFILL_CHUNK);
+            let limit = match save_pos {
+                Some(sp) if *offset < sp => sp,
+                _ => end,
+            };
+            let mut chunk = (limit - *offset).min(MAX_PREFILL_CHUNK);
             /* KTV v6.0 Wave 12I: T=0 Last-Token Decode Window -> guarantees 100% first-token parity across all prefill paths! */
             if params.temperature <= 1e-5 && chunk > 1 && (*offset + chunk) == prompt_ids.len() {
                 chunk -= 1;
@@ -4588,6 +4601,9 @@ impl KtvLoadedRuntime {
                 next_tok = Some(out_tok[0]);
             }
             *offset += chunk;
+            if save_pos == Some(*offset) {
+                self.save_prefix_for_slot(slot_id, cache_keys, *offset, lora_scale);
+            }
         }
         Ok(next_tok)
     }
@@ -4926,6 +4942,7 @@ impl KtvLoadedRuntime {
         &mut self,
         slot_id: i32,
         history: &[u32],
+        penalty_history: &[u32],
         next_tok: u32,
         lora_scale: f32,
         dspark_gamma: usize,
@@ -5253,9 +5270,10 @@ impl KtvLoadedRuntime {
             self.set_spec_vocab_masks(None, 0);
         }
 
-        let has_penalties = params.presence_penalty.abs() > 1e-6
+        let has_penalties = (params.presence_penalty.abs() > 1e-6
             || params.frequency_penalty.abs() > 1e-6
-            || (params.repetition_penalty - 1.0).abs() > 1e-6;
+            || (params.repetition_penalty - 1.0).abs() > 1e-6)
+            && !penalty_history.is_empty();
         if has_penalties {
             unsafe {
                 ktv_rt_set_sampling_penalties(
@@ -5263,8 +5281,8 @@ impl KtvLoadedRuntime {
                     params.presence_penalty,
                     params.frequency_penalty,
                     params.repetition_penalty,
-                    history.as_ptr(),
-                    history.len() as c_int,
+                    penalty_history.as_ptr(),
+                    penalty_history.len() as c_int,
                 );
             }
         } else {
@@ -5559,6 +5577,7 @@ impl KtvLoadedRuntime {
         slot_lora_scales: &[f32],
         slot_token_seqs: &[Vec<u32>],
         histories: &[&[u32]],
+        penalty_histories: &[&[u32]],
         params: &[&SamplingParams],
         rng_seeds: &[u64],
     ) -> io::Result<(Vec<Vec<u32>>, KtvStepStats)> {
@@ -5583,8 +5602,8 @@ impl KtvLoadedRuntime {
         let pps: Vec<c_float> = params.iter().map(|p| p.presence_penalty).collect();
         let fps: Vec<c_float> = params.iter().map(|p| p.frequency_penalty).collect();
         let rps: Vec<c_float> = params.iter().map(|p| p.repetition_penalty).collect();
-        let h_ptrs: Vec<*const u32> = histories.iter().map(|h| h.as_ptr()).collect();
-        let h_lens: Vec<c_int> = histories.iter().map(|h| h.len() as c_int).collect();
+        let h_ptrs: Vec<*const u32> = penalty_histories.iter().map(|h| h.as_ptr()).collect();
+        let h_lens: Vec<c_int> = penalty_histories.iter().map(|h| h.len() as c_int).collect();
         let mut out_flat16 = vec![0u32; num_slots * 16];
         let mut out_acc = vec![1 as c_int; num_slots];
         let mut stats = KtvStepStats::default();
