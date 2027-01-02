@@ -2764,6 +2764,7 @@ struct SubmittedChat {
     has_tools: bool,
     allow_literal_dsml_text: bool,
     offered_tools: Vec<String>,
+    offered_tool_meta: Vec<OfferedToolMeta>,
     stop: Vec<String>,
     include_usage: bool,
     continuous_usage_stats: bool,
@@ -2913,6 +2914,7 @@ fn prepare_and_submit_chat(
         has_tools: req.has_tools,
         allow_literal_dsml_text: req.allow_literal_dsml_text,
         offered_tools: req.offered_tools,
+        offered_tool_meta: req.offered_tool_meta,
         stop: req.stop,
         include_usage: req.include_usage,
         continuous_usage_stats: req.continuous_usage_stats,
@@ -2952,6 +2954,7 @@ struct ChatReq {
     has_tools: bool,
     allow_literal_dsml_text: bool,
     offered_tools: Vec<String>,
+    offered_tool_meta: Vec<OfferedToolMeta>,
     bad_request: Option<String>,
     max_tokens: usize,
     temperature: f32,
@@ -3221,10 +3224,87 @@ fn is_context_length_error(msg: &str) -> bool {
     msg.starts_with("context_length_exceeded") || msg.starts_with("prompt is too long:")
 }
 
+#[derive(Clone, Debug)]
+struct OfferedToolMeta {
+    name: String,
+    props: Vec<String>,
+    required: Vec<String>,
+}
+
+fn parse_tool_schema_meta(schema: &str) -> (Vec<String>, Vec<String>) {
+    let mut props = Vec::new();
+    let mut required = Vec::new();
+    if let Some(pval) = find_top_level_value(schema, "properties").filter(|v| v.starts_with('{')) {
+        let bytes = pval.as_bytes();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') { i += 1; }
+            if i >= bytes.len() || bytes[i] == b'}' { break; }
+            if bytes[i] != b'"' { break; }
+            let Some(k) = decode_json_str_at(pval, &mut i) else { break };
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+            if i >= bytes.len() || bytes[i] != b':' { break; }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() { i += 1; }
+            let Some(ve) = skip_json_value(bytes, i) else { break };
+            if !k.is_empty() {
+                props.push(k);
+            }
+            i = ve;
+        }
+    }
+    if let Some(rval) = find_top_level_value(schema, "required").filter(|v| v.starts_with('[')) {
+        let bytes = rval.as_bytes();
+        let mut i = 1usize;
+        while i < bytes.len() {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') { i += 1; }
+            if i >= bytes.len() || bytes[i] == b']' { break; }
+            if bytes[i] == b'"' {
+                if let Some(rk) = decode_json_str_at(rval, &mut i) {
+                    if !rk.is_empty() { required.push(rk); }
+                } else { break; }
+            } else {
+                let Some(ve) = skip_json_value(bytes, i) else { break };
+                i = ve;
+            }
+        }
+    }
+    (props, required)
+}
+
+/// KTV v9.26: Strictly unambiguous schema-based tool inference when DeepSeek-V4.1 at >500K context omits
+/// `<｜DSML｜ invoke name="...">` (either inside `<｜DSML｜ calls>` or emitting bare `<｜DSML｜ parameter>` tags).
+/// Never guesses when 0 or >1 tools match (strict fail-closed).
+#[cfg(target_os = "linux")]
+fn infer_unique_tool_from_params(pnames: &[String], offered_meta: &[OfferedToolMeta]) -> Option<String> {
+    if pnames.is_empty() || offered_meta.is_empty() {
+        return None;
+    }
+    let matches: Vec<&OfferedToolMeta> = offered_meta
+        .iter()
+        .filter(|t| {
+            !t.props.is_empty()
+                && pnames.iter().all(|p| t.props.iter().any(|k| k == p))
+                && t.required.iter().all(|r| pnames.iter().any(|p| p == r))
+        })
+        .collect();
+    if matches.len() == 1 {
+        return Some(matches[0].name.clone());
+    }
+    if matches.len() > 1 {
+        let exact: Vec<&OfferedToolMeta> = matches.into_iter().filter(|t| t.props.len() == pnames.len()).collect();
+        if exact.len() == 1 {
+            return Some(exact[0].name.clone());
+        }
+    }
+    None
+}
+
 fn push_dsml_tool_obj(
     obj: &str,
     ns_prefix: Option<(&str, &str)>,
     offered: &mut Vec<String>,
+    offered_meta: &mut Vec<OfferedToolMeta>,
     defs: &mut Vec<String>,
 ) {
     // OpenAI style: {"type":"function","function":{"name":...,"description":...,"parameters":...}}
@@ -3273,7 +3353,9 @@ fn push_dsml_tool_obj(
             schema = r#"{"type":"object","properties":{"command":{"type":"string","enum":["view","create","str_replace","insert","undo_edit"]},"path":{"type":"string"},"file_text":{"type":"string"},"old_str":{"type":"string"},"new_str":{"type":"string"},"insert_line":{"type":"integer"}},"required":["command","path"]}"#.to_string();
         }
     }
+    let (props, required) = parse_tool_schema_meta(&schema);
     offered.push(name.clone());
+    offered_meta.push(OfferedToolMeta { name: name.clone(), props, required });
     defs.push(format!(
         "{{\"name\":\"{}\",\"description\":\"{}\",\"parameters\":{schema}}}",
         json_escape(&name),
@@ -3284,7 +3366,12 @@ fn push_dsml_tool_obj(
 /// KTV v9.15 Cache-Preserving `tool_choice` + v9.18 Codex `type:"namespace"` flattening:
 /// keeps token-0 `system_tools_block` 100% BIT-IDENTICAL across `auto` / `none` / `required` / named `tool_choice`
 /// and places `tail_choice_note` at the end of `messages` so switching `tool_choice` preserves 99.9% KV cache!
+#[cfg(test)]
 fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<String>, bool)> {
+    build_dsml_tools_system_block_with_meta(body).map(|(b, n, o, _m, d)| (b, n, o, d))
+}
+
+fn build_dsml_tools_system_block_with_meta(body: &str) -> Option<(String, String, Vec<String>, Vec<OfferedToolMeta>, bool)> {
     let tval = find_top_level_value(body, "tools")?;
     let bytes = tval.as_bytes();
     if bytes.first() != Some(&b'[') {
@@ -3292,6 +3379,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
     }
     let mut defs = Vec::new();
     let mut offered = Vec::new();
+    let mut offered_meta = Vec::new();
     let mut i = 1usize;
     while i < bytes.len() {
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') { i += 1; }
@@ -3311,7 +3399,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
                         if j >= sb.len() || sb[j] == b']' { break; }
                         if sb[j] == b'{' {
                             let Some(send) = skip_json_value(sb, j) else { break };
-                            push_dsml_tool_obj(&sub_arr[j..send], Some((&ns_name, &ns_desc)), &mut offered, &mut defs);
+                            push_dsml_tool_obj(&sub_arr[j..send], Some((&ns_name, &ns_desc)), &mut offered, &mut offered_meta, &mut defs);
                             j = send;
                         } else {
                             break;
@@ -3319,7 +3407,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
                     }
                 }
             } else {
-                push_dsml_tool_obj(obj, None, &mut offered, &mut defs);
+                push_dsml_tool_obj(obj, None, &mut offered, &mut offered_meta, &mut defs);
             }
             i = end;
         } else {
@@ -3363,6 +3451,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
                     // Wave 13E: Strictly enforce named tool_choice (prompt + offered whitelist fail-closed!)
                     if offered.iter().any(|o| o == &fnm) {
                         offered.retain(|o| o == &fnm);
+                        offered_meta.retain(|m| m.name == fnm);
                     }
                     choice_note = format!("\n\nIMPORTANT: You MUST invoke ONLY the tool \"{fnm}\" in this response and MUST NOT call any other tool.");
                 }
@@ -3374,7 +3463,7 @@ fn build_dsml_tools_system_block(body: &str) -> Option<(String, String, Vec<Stri
         "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n{}\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.",
         defs.join("\n")
     );
-    Some((block, choice_note, offered, tools_disabled))
+    Some((block, choice_note, offered, offered_meta, tools_disabled))
 }
 
 fn append_tail_choice_note(messages: &mut Vec<(String, String)>, note: &str) {
@@ -4303,14 +4392,89 @@ fn is_valid_json_value(s: &str) -> bool {
 /// - Validates `!is_str` values with strict RFC 8259 JSON parser (never emits `NaN`, `inf`, `+1`, `01`, or broken objects!).
 /// - Validates extracted function names against `offered_tools` whitelist.
 #[cfg(target_os = "linux")]
+fn parse_dsml_params_seq(src: &str) -> (Vec<String>, Vec<String>, usize, bool) {
+    let mut pnames = Vec::new();
+    let mut kv_pairs = Vec::new();
+    let mut cur = 0usize;
+    let mut all_valid = true;
+    while cur < src.len() {
+        let tail = &src[cur..];
+        let Some(pm) = find_dsml_any_param(tail) else { break };
+        if !tail[..pm.start()].trim().is_empty() {
+            break;
+        }
+        match pm {
+            DsmlParamMatch::Standard { kw_end: p_kw_end, .. } => {
+                let pa = &tail[p_kw_end..];
+                let Some(pgt) = pa.find('>') else { all_valid = false; break };
+                let pattrs = &pa[..pgt];
+                let pname = extract_dsml_attr(pattrs, "name").unwrap_or("");
+                let is_str = !extract_dsml_attr(pattrs, "string")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+                let pv_start = &pa[pgt + 1..];
+                let Some((pen, after_pclose)) = find_structural_param_close(pv_start) else {
+                    all_valid = false;
+                    break;
+                };
+                let raw_pval = &pv_start[..pen];
+                if !pname.is_empty() {
+                    pnames.push(pname.to_string());
+                    if !is_str {
+                        let pval_t = raw_pval.trim();
+                        if is_valid_json_value(pval_t) {
+                            kv_pairs.push(format!("\"{}\":{}", json_escape(pname), pval_t));
+                        } else {
+                            kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                        }
+                    } else {
+                        kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                    }
+                }
+                cur += p_kw_end + pgt + 1 + after_pclose;
+            }
+            DsmlParamMatch::Shorthand { pname, val_start, quote, .. } => {
+                let pv_start = &tail[val_start..];
+                let Some((pen, after_pclose)) = find_structural_param_close_ex(pv_start, Some(pname)) else {
+                    all_valid = false;
+                    break;
+                };
+                let mut raw_pval = &pv_start[..pen];
+                if let Some(q) = quote {
+                    let qch = q as char;
+                    if let Some(stripped) = raw_pval.strip_suffix(qch) {
+                        raw_pval = stripped;
+                    }
+                }
+                if !pname.is_empty() {
+                    pnames.push(pname.to_string());
+                    kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
+                }
+                cur += val_start + after_pclose;
+            }
+        }
+    }
+    (pnames, kv_pairs, cur, all_valid)
+}
+
+#[cfg(target_os = "linux")]
 fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (String, Vec<(String, String)>) {
-    extract_dsml_tool_calls_ex(text, offered_tools, false)
+    extract_dsml_tool_calls_full(text, offered_tools, &[], false)
 }
 
 #[cfg(target_os = "linux")]
 fn extract_dsml_tool_calls_ex(
     text: &str,
     offered_tools: &[String],
+    allow_unclosed_outer_calls: bool,
+) -> (String, Vec<(String, String)>) {
+    extract_dsml_tool_calls_full(text, offered_tools, &[], allow_unclosed_outer_calls)
+}
+
+#[cfg(target_os = "linux")]
+fn extract_dsml_tool_calls_full(
+    text: &str,
+    offered_tools: &[String],
+    offered_meta: &[OfferedToolMeta],
     allow_unclosed_outer_calls: bool,
 ) -> (String, Vec<(String, String)>) {
     let resolve_offered = |nm: &str| -> Option<String> {
@@ -4482,6 +4646,22 @@ fn extract_dsml_tool_calls_ex(
                 break;
             }
         }
+        // KTV v9.26 Pattern A: `<｜DSML｜ calls>` with omitted `<｜DSML｜ invoke name="...">` (direct parameters inside calls).
+        // Strictly recover ONLY when emitted parameter names uniquely match one offered tool's JSON schema!
+        if block_calls.is_empty() && find_dsml_open_tag(block, &["invoke"], false).is_none() {
+            let (pnames, kv_pairs, _end, all_valid) = parse_dsml_params_seq(block);
+            if all_valid && !kv_pairs.is_empty() {
+                if let Some(inferred) = infer_unique_tool_from_params(&pnames, offered_meta) {
+                    if let Some(resolved) = resolve_offered(&inferred) {
+                        eprintln!(
+                            "[KTV-ToolDiag] kind=recovered_omitted_invoke_in_calls tool={} params={:?}",
+                            resolved, pnames
+                        );
+                        block_calls.push((resolved, format!("{{{}}}", kv_pairs.join(","))));
+                    }
+                }
+            }
+        }
         let mut had_preserved_calls_block = false;
         clean.push_str(prefix_txt);
         if block_calls.is_empty() {
@@ -4593,6 +4773,83 @@ fn extract_dsml_tool_calls_ex(
         clean = clean_b;
     }
 
+    // 1c. KTV v9.26 Pattern B: Standalone bare `<｜DSML｜ parameter ...>...</｜DSML｜ parameter>` outside code fences
+    // when model at >500K context omits BOTH `<｜DSML｜ calls>` and `<｜DSML｜ invoke name="...">`.
+    // Recovers into a valid structured tool_call ONLY when emitted params uniquely match one offered tool schema!
+    if !offered_meta.is_empty()
+        && clean.contains("DSML")
+        && find_dsml_open_tag(&clean, &["function_calls", "calls"], true).is_none()
+        && find_dsml_open_tag(&clean, &["invoke"], false).is_none()
+    {
+        let mut clean_c = String::with_capacity(clean.len());
+        let mut rc = clean.as_str();
+        let mut in_fence = false;
+        while !rc.is_empty() {
+            if in_fence {
+                if let Some(fp) = rc.find("```") {
+                    clean_c.push_str(&rc[..fp + 3]);
+                    rc = &rc[fp + 3..];
+                    in_fence = false;
+                } else {
+                    clean_c.push_str(rc);
+                    break;
+                }
+                continue;
+            }
+            let fence_pos = rc.find("```");
+            let param_opt = find_dsml_open_tag(rc, &["parameter"], false);
+            match (fence_pos, param_opt) {
+                (Some(fp), Some((pst, _))) if fp < pst => {
+                    clean_c.push_str(&rc[..fp + 3]);
+                    rc = &rc[fp + 3..];
+                    in_fence = true;
+                }
+                (_, Some((pst, _))) => {
+                    clean_c.push_str(&rc[..pst]);
+                    let sub = &rc[pst..];
+                    let (pnames, kv_pairs, consumed, all_valid) = parse_dsml_params_seq(sub);
+                    let mut end_rel = consumed;
+                    // Consume any trailing `</｜DSML｜ invoke>` / `</｜DSML｜ calls>` right after the bare parameter block
+                    loop {
+                        let rem_ws = &sub[end_rel..];
+                        let ws_len = rem_ws.len() - rem_ws.trim_start().len();
+                        if let Some((0, cl_end)) = find_dsml_close_tag(&rem_ws[ws_len..], &["invoke", "calls", "function_calls"]) {
+                            end_rel += ws_len + cl_end;
+                        } else {
+                            break;
+                        }
+                    }
+                    if all_valid && !kv_pairs.is_empty() {
+                        if let Some(inferred) = infer_unique_tool_from_params(&pnames, offered_meta) {
+                            if let Some(resolved) = resolve_offered(&inferred) {
+                                eprintln!(
+                                    "[KTV-ToolDiag] kind=recovered_bare_param_call tool={} params={:?}",
+                                    resolved, pnames
+                                );
+                                calls.push((resolved, format!("{{{}}}", kv_pairs.join(","))));
+                                rc = &sub[end_rel..];
+                                continue;
+                            }
+                        }
+                    }
+                    // Fail-closed: preserve verbatim if schema match is ambiguous/malformed
+                    clean_c.push_str(sub);
+                    break;
+                }
+                (Some(fp), None) => {
+                    clean_c.push_str(&rc[..fp + 3]);
+                    rc = &rc[fp + 3..];
+                    in_fence = true;
+                }
+                (None, None) => {
+                    clean_c.push_str(rc);
+                    break;
+                }
+            }
+        }
+        clean = clean_c;
+    }
+
     // 2. Fallback `<tool_call>{"name":"...","arguments":{...}}</tool_call>` (strictly requires `</tool_call>`!)
     if calls.is_empty() && clean.contains("<tool_call>") {
         let mut clean2 = String::with_capacity(clean.len());
@@ -4646,6 +4903,7 @@ struct KtvStreamDeltaParser {
     emitted_any_content: bool,
     stripped_no_tools_block: bool,
     offered_tools: Vec<String>,
+    offered_meta: Vec<OfferedToolMeta>,
     stripped_open_think: bool,
     in_tool_block: bool,
     truncated_tool_block: bool,
@@ -4658,7 +4916,18 @@ struct KtvStreamDeltaParser {
 
 #[cfg(target_os = "linux")]
 impl KtvStreamDeltaParser {
+    #[cfg(test)]
     fn new(thinking: bool, has_tools: bool, sanitize_no_tools: bool, offered_tools: Vec<String>) -> Self {
+        Self::with_meta(thinking, has_tools, sanitize_no_tools, offered_tools, Vec::new())
+    }
+
+    fn with_meta(
+        thinking: bool,
+        has_tools: bool,
+        sanitize_no_tools: bool,
+        offered_tools: Vec<String>,
+        offered_meta: Vec<OfferedToolMeta>,
+    ) -> Self {
         Self {
             in_thinking: thinking,
             has_tools,
@@ -4668,6 +4937,7 @@ impl KtvStreamDeltaParser {
             emitted_any_content: false,
             stripped_no_tools_block: false,
             offered_tools,
+            offered_meta,
             stripped_open_think: false,
             in_tool_block: false,
             truncated_tool_block: false,
@@ -4705,6 +4975,8 @@ impl KtvStreamDeltaParser {
                 "<｜DSML｜ calls>",
                 "<｜DSML｜invoke",
                 "<｜DSML｜ invoke",
+                "<｜DSML｜parameter",
+                "<｜DSML｜ parameter",
                 "< ｜DSML｜function_calls>",
                 "< ｜DSML｜ function_calls>",
                 "< ｜DSML｜calls>",
@@ -4715,6 +4987,8 @@ impl KtvStreamDeltaParser {
                 "<|DSML| calls>",
                 "<|DSML|invoke",
                 "<|DSML| invoke",
+                "<|DSML|parameter",
+                "<|DSML| parameter",
                 "< | DSML | function_calls>",
                 "< | DSML | calls>",
                 "</｜DSML｜function_calls>",
@@ -4730,8 +5004,8 @@ impl KtvStreamDeltaParser {
                 "</tool_call>",
             ],
         );
-        // Dynamic guard for arbitrary whitespace inside an unclosed `<...` or `</...` DSML tag (up to 40 bytes without `>`):
-        let win_start = s.len().saturating_sub(40);
+        // Dynamic guard for arbitrary whitespace/attributes inside an unclosed `<...` or `</...` DSML tag (up to 128 bytes without `>`):
+        let win_start = s.len().saturating_sub(128);
         let mut ws_start = win_start;
         while ws_start < s.len() && !s.is_char_boundary(ws_start) {
             ws_start += 1;
@@ -4924,6 +5198,10 @@ impl KtvStreamDeltaParser {
                             find_scoped_dsml_invoke_close(&self.tool_buf[body_start..])
                                 .map(|(_, end)| body_start + end)
                         })
+                } else if self.tool_end_tag == "DSML_PARAM" {
+                    find_dsml_close_tag(&self.tool_buf, &["function_calls", "calls"])
+                        .or_else(|| find_dsml_close_tag(&self.tool_buf, &["invoke"]))
+                        .map(|(_, end)| end)
                 } else {
                     self.tool_buf.find(self.tool_end_tag).map(|en| en + self.tool_end_tag.len())
                 };
@@ -4931,7 +5209,7 @@ impl KtvStreamDeltaParser {
                     let rest_tail = self.tool_buf[close_end..].to_string();
                     self.tool_buf.truncate(close_end);
                     let blk = std::mem::take(&mut self.tool_buf);
-                    let (rem, calls) = extract_dsml_tool_calls_checked(&blk, &self.offered_tools);
+                    let (rem, calls) = extract_dsml_tool_calls_full(&blk, &self.offered_tools, &self.offered_meta, false);
                     if calls.is_empty() && !blk.is_empty() {
                         let head: String = blk.chars().take(160).collect();
                         let tail_chars: Vec<char> = blk.chars().collect();
@@ -4972,8 +5250,8 @@ impl KtvStreamDeltaParser {
                     let blk = std::mem::take(&mut self.tool_buf);
                     let mut recovered_n = 0usize;
                     if !hit_length && !blk.is_empty() {
-                        // EOS/cap without max_tokens truncation: try strict parse (recovers only fully closed invokes!)
-                        let (rem, calls) = extract_dsml_tool_calls_ex(&blk, &self.offered_tools, true);
+                        // EOS/cap without max_tokens truncation: try strict parse (recovers only fully closed invokes/params!)
+                        let (rem, calls) = extract_dsml_tool_calls_full(&blk, &self.offered_tools, &self.offered_meta, true);
                         recovered_n = calls.len();
                         if !calls.is_empty() {
                             self.held_pre_tool_nl.clear();
@@ -5025,13 +5303,15 @@ impl KtvStreamDeltaParser {
                 let fence_pos = self.pending.find("```");
                 let pos_dsml = find_dsml_open_tag(&self.pending, &["function_calls", "calls"], true).map(|(p, _)| p);
                 let pos_inv = find_dsml_open_tag(&self.pending, &["invoke"], false).map(|(p, _)| p);
+                let pos_param = find_dsml_open_tag(&self.pending, &["parameter"], false).map(|(p, _)| p);
                 let pos_tc = self.pending.find(OPEN_TC);
                 let orph_opt = find_orphan_dsml_close_tag(&self.pending);
                 let mut best_pos = usize::MAX;
-                let mut kind = 0u8; // 1=fence, 2=DSML calls open, 3=TC open, 4=orphan close, 5=bare DSML invoke open
+                let mut kind = 0u8; // 1=fence, 2=DSML calls open, 3=TC open, 4=orphan close, 5=bare DSML invoke open, 6=bare DSML param open
                 if let Some(p) = fence_pos { if p < best_pos { best_pos = p; kind = 1; } }
                 if let Some(p) = pos_dsml { if p < best_pos { best_pos = p; kind = 2; } }
                 if let Some(p) = pos_inv { if p < best_pos { best_pos = p; kind = 5; } }
+                if let Some(p) = pos_param { if p < best_pos { best_pos = p; kind = 6; } }
                 if let Some(p) = pos_tc { if p < best_pos { best_pos = p; kind = 3; } }
                 if let Some((p, _)) = orph_opt { if p < best_pos { best_pos = p; kind = 4; } }
 
@@ -5042,7 +5322,7 @@ impl KtvStreamDeltaParser {
                         self.in_code_fence = true;
                         continue;
                     }
-                    2 | 3 | 5 => {
+                    2 | 3 | 5 | 6 => {
                         if best_pos > 0 {
                             let before: String = self.pending.drain(..best_pos).collect();
                             let trimmed = before.trim_end_matches(|c| c == '\n' || c == '\r');
@@ -5058,6 +5338,7 @@ impl KtvStreamDeltaParser {
                         self.tool_end_tag = match kind {
                             2 => "DSML",
                             5 => "DSML_INVOKE",
+                            6 => "DSML_PARAM",
                             _ => CLOSE_TC,
                         };
                         continue;
@@ -5525,6 +5806,7 @@ fn parse_chat_request(body: &str) -> ChatReq {
         has_tools: false,
         allow_literal_dsml_text: false,
         offered_tools: Vec::new(),
+        offered_tool_meta: Vec::new(),
         bad_request: None,
         max_tokens: 8192,
         temperature: 0.6,
@@ -5730,9 +6012,10 @@ fn parse_chat_request(body: &str) -> ChatReq {
             Err(e) => if req.bad_request.is_none() { req.bad_request = Some(e); },
         }
     }
-    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, offered_meta, disabled)) = build_dsml_tools_system_block_with_meta(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
+        req.offered_tool_meta = offered_meta;
         inject_tools_into_messages(&mut req.messages, &tb);
         append_tail_choice_note(&mut req.messages, &tc_note);
     }
@@ -5865,6 +6148,7 @@ fn parse_responses_request(body: &str) -> ChatReq {
         has_tools: false,
         allow_literal_dsml_text: false,
         offered_tools: Vec::new(),
+        offered_tool_meta: Vec::new(),
         bad_request: None,
         max_tokens: 1024,
         temperature: 0.6,
@@ -6007,9 +6291,10 @@ fn parse_responses_request(body: &str) -> ChatReq {
             Err(e) => if req.bad_request.is_none() { req.bad_request = Some(e); },
         }
     }
-    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, offered_meta, disabled)) = build_dsml_tools_system_block_with_meta(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
+        req.offered_tool_meta = offered_meta;
         inject_tools_into_messages(&mut req.messages, &tb);
         append_tail_choice_note(&mut req.messages, &tc_note);
     }
@@ -6027,6 +6312,7 @@ fn parse_anthropic_request(body: &str) -> ChatReq {
         has_tools: false,
         allow_literal_dsml_text: false,
         offered_tools: Vec::new(),
+        offered_tool_meta: Vec::new(),
         bad_request: None,
         max_tokens: 1024,
         temperature: 0.6,
@@ -6155,9 +6441,10 @@ fn parse_anthropic_request(body: &str) -> ChatReq {
             }
         }
     }
-    if let Some((tb, tc_note, offered, disabled)) = build_dsml_tools_system_block(body) {
+    if let Some((tb, tc_note, offered, offered_meta, disabled)) = build_dsml_tools_system_block_with_meta(body) {
         req.has_tools = !disabled;
         req.offered_tools = offered;
+        req.offered_tool_meta = offered_meta;
         inject_tools_into_messages(&mut req.messages, &tb);
         append_tail_choice_note(&mut req.messages, &tc_note);
     }
@@ -6484,7 +6771,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.25","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.26","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -6690,12 +6977,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 let Some(sub) = prepare_and_submit_chat(&mut stream, &state, engine_tx, tok, req, prev, mp_lvl, false, "empty_messages") else {
                     return;
                 };
-                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, stop, include_usage, continuous_usage_stats, prompt_tokens, stream: is_stream } = sub;
+                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, offered_tool_meta, stop, include_usage, continuous_usage_stats, prompt_tokens, stream: is_stream } = sub;
                 let req_id = format!("chatcmpl-ktv-{created}-{}", prev);
 
                 if is_stream {
                     if stream.write_all(SSE_HEADERS.as_bytes()).is_err() || stream.flush().is_err() { cancel_flag.store(true, Ordering::Release); return; }
-                    let mut parser = KtvStreamDeltaParser::new(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools);
+                    let mut parser = KtvStreamDeltaParser::with_meta(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools, offered_tool_meta);
                     let emit_delta = |stream: &mut TcpStream, d: StreamDelta, cur_ctok: Option<usize>| -> bool {
                         let usage_suffix = if continuous_usage_stats {
                             if let Some(ct) = cur_ctok {
@@ -6868,7 +7155,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     let reasoning_json = rz_opt.map(|r| format!(",\"reasoning_content\":\"{}\"", json_escape(&r))).unwrap_or_default();
                     let hit_length = !rep.stopped_by_eos && !hit_stop;
                     let (final_content, tool_calls_json, fin) = if has_tools {
-                        let (rem_txt, tcs) = extract_dsml_tool_calls_ex(raw_content, &offered_tools, !hit_length);
+                        let (rem_txt, tcs) = extract_dsml_tool_calls_full(raw_content, &offered_tools, &offered_tool_meta, !hit_length);
                         if !tcs.is_empty() {
                             let tc_items: Vec<String> = tcs.iter().enumerate().map(|(ti, (name, args))| {
                                 format!(
@@ -6949,7 +7236,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 let Some(sub) = prepare_and_submit_chat(&mut stream, &state, engine_tx, tok, req, prev, mp_lvl, true, "empty_messages") else {
                     return;
                 };
-                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, stop, stream: is_stream, .. } = sub;
+                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, offered_tool_meta, stop, stream: is_stream, .. } = sub;
                 let msg_id = format!("msg_ktv_{created}_{prev}");
 
                 if is_stream {
@@ -6958,7 +7245,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                         "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"{msg_id}\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"{resp_model}\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{{\"input_tokens\":0,\"output_tokens\":0}}}}}}\n\n"
                     );
                     if stream.write_all(start_ev.as_bytes()).is_err() || stream.flush().is_err() { cancel_flag.store(true, Ordering::Release); return; }
-                    let mut parser = KtvStreamDeltaParser::new(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools);
+                    let mut parser = KtvStreamDeltaParser::with_meta(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools, offered_tool_meta);
                     let mut open_block: Option<(&'static str, usize)> = None;
                     let mut next_block_idx: usize = 0;
                     let mut emit_anth = |stream: &mut TcpStream, d: StreamDelta| -> bool {
@@ -7162,7 +7449,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                         blocks.push(format!("{{\"type\":\"thinking\",\"thinking\":\"{}\"}}", json_escape(&clean_r)));
                     }
                     if has_tools {
-                        let (rem_txt, tcs) = extract_dsml_tool_calls_checked(raw_body, &offered_tools);
+                        let (rem_txt, tcs) = extract_dsml_tool_calls_full(raw_body, &offered_tools, &offered_tool_meta, !hit_length);
                         if !rem_txt.is_empty() {
                             blocks.push(format!("{{\"type\":\"text\",\"text\":\"{}\"}}", json_escape(&rem_txt)));
                         }
@@ -7237,11 +7524,11 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 let Some(sub) = prepare_and_submit_chat(&mut stream, &state, engine_tx, tok, req, prev, mp_lvl, false, "empty_input") else {
                     return;
                 };
-                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, stop, stream: is_stream, .. } = sub;
+                let SubmittedChat { resp_model, effective_scale, created, ev_rx, cancel_flag, thinking, has_tools, allow_literal_dsml_text, offered_tools, offered_tool_meta, stop, stream: is_stream, .. } = sub;
                 let resp_id = format!("resp_ktv_{created}_{prev}");
                 if is_stream {
                     if stream.write_all(SSE_HEADERS.as_bytes()).is_err() || stream.flush().is_err() { cancel_flag.store(true, Ordering::Release); return; }
-                    let mut parser = KtvStreamDeltaParser::new(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools);
+                    let mut parser = KtvStreamDeltaParser::with_meta(thinking, has_tools, !has_tools && !allow_literal_dsml_text, offered_tools, offered_tool_meta);
                     let emit_resp = |stream: &mut TcpStream, d: StreamDelta| -> bool {
                         let chunk = match d {
                             StreamDelta::Reasoning(r) => format!(
@@ -7383,7 +7670,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                     let hit_length = !rep.stopped_by_eos && !hit_stop;
                     let resp_status = if hit_length { "incomplete" } else { "completed" };
                     let (out_txt, tcs) = if has_tools {
-                        extract_dsml_tool_calls_checked(raw_body, &offered_tools)
+                        extract_dsml_tool_calls_full(raw_body, &offered_tools, &offered_tool_meta, !hit_length)
                     } else if !allow_literal_dsml_text {
                         (sanitize_no_tools_markup(raw_body), Vec::new())
                     } else {
@@ -8412,5 +8699,76 @@ mod wave12k_dsml_tests {
             }
             assert!(text2.starts_with("示例：\n\n<｜DSML｜ calls>"), "quoted DSML must keep \\n\\n: {text2:?}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_v926_omitted_invoke_and_bare_param_recovery() {
+        let tools_json = r#"{
+            "tools": [
+                {"type":"function","function":{"name":"pwsh","description":"Run PowerShell","parameters":{"type":"object","properties":{"description":{"type":"string"},"command":{"type":"string"},"timeoutMs":{"type":"integer"}},"required":["command"]}}},
+                {"type":"function","function":{"name":"apply_patch","description":"Edit files","parameters":{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}}},
+                {"type":"function","function":{"name":"cua_run_code","description":"GUI","parameters":{"type":"object","properties":{"title":{"type":"string"},"code":{"type":"string"}},"required":["code"]}}}
+            ]
+        }"#;
+        let (_blk, _note, offered, meta, _dis) = build_dsml_tools_system_block_with_meta(tools_json).expect("tools");
+        assert_eq!(meta.len(), 3);
+
+        // 1. Live Pattern A (ktv-server.log L14685): `<｜DSML｜ calls>` with omitted `<｜DSML｜ invoke name="pwsh">`
+        let pat_a = concat!(
+            "<｜DSML｜ calls>\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Check .61 and .62 status</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">Get-Process</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"timeoutMs\" string=\"false\">120000</｜DSML｜ parameter>\n",
+            "</｜DSML｜ calls>"
+        );
+        let (ca, calls_a) = extract_dsml_tool_calls_full(pat_a, &offered, &meta, false);
+        assert!(ca.is_empty(), "Pattern A must not leak text: {ca:?}");
+        assert_eq!(calls_a.len(), 1);
+        assert_eq!(calls_a[0].0, "pwsh");
+        assert_eq!(calls_a[0].1, r#"{"description":"Check .61 and .62 status","command":"Get-Process","timeoutMs":120000}"#);
+
+        // 2. Live Pattern B (09:59:11Z screenshot): prose + bare `<｜DSML｜ parameter>` (both calls & invoke omitted!)
+        //    Streamed in 7-char chunks through KtvStreamDeltaParser::with_meta -> ZERO `="true">` leak & clean pwsh call!
+        let pat_b = concat!(
+            "我改用更直接的方式：用 PowerShell 把 PID 46856 的窗口保存为 PNG。\n\n",
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Capture mstsc window 46856 to PNG</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">$ErrorActionPreference='Stop'; Write-Host ok</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"timeoutMs\" string=\"false\">120000</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        );
+        let mut p = KtvStreamDeltaParser::with_meta(false, true, false, offered.clone(), meta.clone());
+        let mut txt = String::new();
+        let mut tcs = Vec::new();
+        let chars: Vec<char> = pat_b.chars().collect();
+        for ch in chars.chunks(7) {
+            let s: String = ch.iter().collect();
+            for d in p.push(&s) {
+                match d {
+                    StreamDelta::Content(c) => txt.push_str(&c),
+                    StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                    StreamDelta::Reasoning(_) => {}
+                }
+            }
+        }
+        for d in p.finish_with_length(false) {
+            match d {
+                StreamDelta::Content(c) => txt.push_str(&c),
+                StreamDelta::ToolCall { name, arguments, .. } => tcs.push((name, arguments)),
+                StreamDelta::Reasoning(_) => {}
+            }
+        }
+        assert_eq!(txt, "我改用更直接的方式：用 PowerShell 把 PID 46856 的窗口保存为 PNG。");
+        assert!(!txt.contains("=\"true\">"), "must never leak split DSML attr");
+        assert_eq!(tcs.len(), 1);
+        assert_eq!(tcs[0].0, "pwsh");
+        assert_eq!(tcs[0].1, r#"{"description":"Capture mstsc window 46856 to PNG","command":"$ErrorActionPreference='Stop'; Write-Host ok","timeoutMs":120000}"#);
+
+        // 3. Ambiguous schema (2 tools share exact same `command` schema) -> strict fail-closed (never guesses!)
+        let ambig_meta = vec![
+            OfferedToolMeta { name: "pwsh".into(), props: vec!["command".into()], required: vec!["command".into()] },
+            OfferedToolMeta { name: "bash".into(), props: vec!["command".into()], required: vec!["command".into()] },
+        ];
+        assert!(infer_unique_tool_from_params(&["command".to_string()], &ambig_meta).is_none());
     }
 }

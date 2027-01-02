@@ -35,6 +35,8 @@ from urllib.parse import urlsplit
 
 BILLING_RE = re.compile(r"(?im)^[ \t]*x-anthropic-billing-header:[^\n]*\n?")
 DSML_TAG_RE = re.compile(r"</?[\uFF5C|]DSML[\uFF5C|][^>\n]*>?")
+DSML_CLOSED_TAG_RE = re.compile(r"</?[\uFF5C|]DSML[\uFF5C|][^>\n]*>")
+DSML_UNCLOSED_TAIL_RE = re.compile(r"</?[\uFF5C|]DSML[\uFF5C|][^>\n]*$")
 UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
 ISO_TS_RE = re.compile(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?\b")
 CLOCK_TS_RE = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b")
@@ -248,7 +250,7 @@ def sanitize_dsml(text: str) -> str:
 
 
 class DsmlStreamGuard:
-    """Zero-latency sliding-tail filter preventing cross-chunk DSML tag leaks."""
+    """Zero-latency sliding-tail filter preventing cross-chunk DSML tag & split-attribute leaks."""
 
     _PREFIXES = ("<\uff5cDSML\uff5c", "</\uff5cDSML\uff5c", "<|DSML|", "</|DSML|")
 
@@ -261,7 +263,18 @@ class DsmlStreamGuard:
         s = self._buf + chunk
         self._buf = ""
         if "DSML" in s:
-            s = sanitize_dsml(s)
+            # Strip ONLY complete `<...>` DSML tags during streaming; hold unclosed `<｜DSML｜...` until `>` arrives
+            # so split attribute fragments (like `="true">`) can NEVER leak into downstream UI!
+            cleaned, n = DSML_CLOSED_TAG_RE.subn("", s)
+            if n:
+                inc_stat("dsml_sanitized", n)
+            s = cleaned
+            m = DSML_UNCLOSED_TAIL_RE.search(s)
+            if m is not None and (len(s) - m.start()) <= 256:
+                self._buf = s[m.start():]
+                return s[:m.start()]
+            if "DSML" in s:
+                s = sanitize_dsml(s)
         # Hold only a partial opener at the very end of the chunk (<= 9 chars)
         tail_idx = s.rfind("<")
         if tail_idx != -1 and len(s) - tail_idx <= 9:
