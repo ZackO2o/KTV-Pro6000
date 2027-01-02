@@ -582,16 +582,17 @@ def _extract_user_text(content) -> str:
 
 def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> str:
     """
-    KTV CrossTurnLoopGuard v3 (2-Stage Escalation + General Near-Duplicate & Verbatim-Prose Loop Catcher):
+    KTV CrossTurnLoopGuard v4 (2-Stage Escalation + Verbatim/Near-Verbatim Prose & Command Loop Catcher):
     - Walks trailing tool-call turns transparently across automated client reminders.
     - Catches exact loops, numeric & alphanumeric/alphabetic suffix counters (`recheck49->50`, `probe62222ai->aj`),
       random temp-file mutations (>=92% O(L) similarity on >=120-char commands with identical paging & stagnant output),
-      and verbatim repeated assistant prose + identical tool + identical output.
-    - Stage 1 (p=1 >=4 stagnant or >=5 repeated; p=2..4 >=3*p stagnant):
-      Appends Pivot Notice + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
-    - Stage 2 Hard Circuit-Breaker (p=1 >=6 stagnant or >=7 repeated; p=2..4 >=4*p stagnant):
+      and verbatim/near-verbatim repeated assistant prose (>=24 chars, same tool & paging, EVEN when command wording
+      or log timestamps vary slightly across turns!).
+    - Stage 1 SOFT Pivot (prose streak >=3, or p=1 >=4 stagnant / >=5 near-dup, or p=2..4 >=3*p stagnant):
+      Appends explicit Anti-Repeat / Pivot Notice + boosts exploration (temperature>=0.75, presence_penalty>=0.4).
+    - Stage 2 HARD Circuit-Breaker (prose streak >=4, or p=1 >=6 stagnant / near-dup, or >=7 repeated, or p=2..4 >=4*p):
       Forces `tool_choice="none"` (KV-cache-preserving via v9.15!) to guarantee clean loop termination.
-    - Changing paging keys, short distinct target sweeps, or progressing tool outputs NEVER false-trigger!
+    - Changing paging keys, short (<24-char) narrations, distinct tool names, or varied narrations NEVER false-trigger!
     """
     turns: list[tuple[str, str, str, tuple[str, ...], str, str]] = []
     pending_tool_outs: list[str] = []
@@ -634,7 +635,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 continue
             break
 
-    if len(turns) < 4:
+    if len(turns) < 3:
         return ""
     turns.reverse()
     skels = [t[0] for t in turns]
@@ -645,6 +646,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
     prose_l = [t[5] for t in turns]
 
     detected_p = 0
+    detected_tag = ""
     hard_break = False
     same_tail_n = 0
     for s in reversed(skels):
@@ -659,31 +661,50 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         else:
             break
 
-    # Near-duplicate & verbatim-prose streak (beats alphabetic/random-hex temp-file counters cleanly)
+    # Near-duplicate command streak & independent verbatim/near-verbatim prose parroting streak
     same_near_n = 1
+    same_prose_n = 1
     last_sc = skels_cnt[-1]
     last_out = outs[-1]
     last_names = names_l[-1]
     last_paging = paging_l[-1]
     last_prose = prose_l[-1]
+    near_alive = True
+    prose_alive = len(last_prose) >= 24
     for i in range(len(turns) - 2, -1, -1):
         if names_l[i] != last_names or paging_l[i] != last_paging:
             break
-        cur_sc = skels_cnt[i]
-        matched = cur_sc == last_sc
-        if not matched and len(last_sc) >= 120 and len(cur_sc) >= 120:
-            la, lb = len(cur_sc), len(last_sc)
-            if min(la, lb) / max(la, lb) >= 0.90:
-                sim = _common_affix_similarity(cur_sc, last_sc)
-                if sim >= 0.92:
-                    matched = True
-                elif outs[i] == last_out and difflib.SequenceMatcher(None, cur_sc[:4096], last_sc[:4096]).quick_ratio() >= 0.92:
-                    matched = True
-        if not matched and last_prose and prose_l[i] == last_prose and outs[i] == last_out:
-            matched = True
-        if matched:
-            same_near_n += 1
-        else:
+        if prose_alive:
+            pi = prose_l[i]
+            if pi == last_prose or (
+                len(last_prose) >= 36
+                and len(pi) >= 36
+                and (
+                    _common_affix_similarity(pi, last_prose) >= 0.90
+                    or difflib.SequenceMatcher(None, pi, last_prose).quick_ratio() >= 0.90
+                )
+            ):
+                same_prose_n += 1
+            else:
+                prose_alive = False
+        if near_alive:
+            cur_sc = skels_cnt[i]
+            matched = cur_sc == last_sc
+            if not matched and len(last_sc) >= 120 and len(cur_sc) >= 120:
+                la, lb = len(cur_sc), len(last_sc)
+                if min(la, lb) / max(la, lb) >= 0.90:
+                    sim = _common_affix_similarity(cur_sc, last_sc)
+                    if sim >= 0.92:
+                        matched = True
+                    elif outs[i] == last_out and difflib.SequenceMatcher(None, cur_sc[:4096], last_sc[:4096]).quick_ratio() >= 0.92:
+                        matched = True
+            if not matched and last_prose and prose_l[i] == last_prose and outs[i] == last_out:
+                matched = True
+            if matched:
+                same_near_n += 1
+            else:
+                near_alive = False
+        if not near_alive and not prose_alive:
             break
 
     eff_same_n = same_tail_n
@@ -695,63 +716,91 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
             eff_same_n = same_near_n
 
     stag_n = sum(1 for o in outs[-eff_same_n:] if o == last_out) if eff_same_n >= 1 else 0
-    if eff_same_n >= 7:
-        detected_p = 1
-        hard_break = True
-    elif eff_same_n >= 4 and (stag_n >= 4 or eff_same_n >= 6):
-        detected_p = 1
-        hard_break = stag_n >= 6 or eff_same_n >= 7
-    if not detected_p:
-        for seq in (skels, skels_cnt):
-            for p in (1, 2, 3, 4):
-                need = 4 if p == 1 else 3 * p
-                if len(seq) < need:
-                    continue
-                tail_s = seq[-need:]
-                tail_o = outs[-need:]
-                pat_s = tail_s[:p]
-                pat_o = tail_o[:p]
-                if all(tail_s[i] == pat_s[i % p] for i in range(need)) and all(tail_o[i] == pat_o[i % p] for i in range(need)):
-                    detected_p = p
-                    hard_need = 6 if p == 1 else 4 * p
-                    if len(seq) >= hard_need:
-                        ht_s = seq[-hard_need:]
-                        ht_o = outs[-hard_need:]
-                        if all(ht_s[i] == pat_s[i % p] for i in range(hard_need)) and all(ht_o[i] == pat_o[i % p] for i in range(hard_need)):
-                            hard_break = True
+    if len(turns) >= 4:
+        if eff_same_n >= 7:
+            detected_p = 1
+            hard_break = True
+        elif eff_same_n >= 4 and (stag_n >= 4 or eff_same_n >= 5):
+            detected_p = 1
+            hard_break = stag_n >= 6 or eff_same_n >= 6
+        if not detected_p:
+            for seq in (skels, skels_cnt):
+                for p in (1, 2, 3, 4):
+                    need = 4 if p == 1 else 3 * p
+                    if len(seq) < need:
+                        continue
+                    tail_s = seq[-need:]
+                    tail_o = outs[-need:]
+                    pat_s = tail_s[:p]
+                    pat_o = tail_o[:p]
+                    if all(tail_s[i] == pat_s[i % p] for i in range(need)) and all(tail_o[i] == pat_o[i % p] for i in range(need)):
+                        detected_p = p
+                        hard_need = 6 if p == 1 else 4 * p
+                        if len(seq) >= hard_need:
+                            ht_s = seq[-hard_need:]
+                            ht_o = outs[-hard_need:]
+                            if all(ht_s[i] == pat_s[i % p] for i in range(hard_need)) and all(ht_o[i] == pat_o[i % p] for i in range(hard_need)):
+                                hard_break = True
+                        break
+                if detected_p:
                     break
-            if detected_p:
-                break
+
+    # Independent verbatim/near-verbatim assistant prose parroting catcher (catches 450K induction-head copy loops
+    # even when command wording or log timestamps drift slightly each turn!)
+    prose_triggered = False
+    if same_prose_n >= 3:
+        prose_hard = same_prose_n >= 4
+        if not detected_p or (prose_hard and not hard_break):
+            detected_p = 1
+            hard_break = hard_break or prose_hard
+            prose_triggered = True
+            detected_tag = f"lg=prose{'_HARD' if hard_break else '_SOFT'}(n={same_prose_n})"
+        elif detected_p:
+            prose_triggered = True
 
     if not detected_p:
         return ""
     inc_stat("loop_guard_pivots")
     if hard_break and isinstance(payload, dict) and payload.get("tools"):
         payload["tool_choice"] = "none"
-        hint = (
-            f"\n[System Loop Circuit-Breaker: Detected a repeating period-{detected_p} tool-call loop "
-            f"({eff_same_n} repeated calls) without progress. Tool execution is paused for this turn. "
-            f"Do NOT attempt to call tools; clearly summarize the tool output you already observed, "
-            f"what is failing or stuck, and the exact next step for the user.]"
-        )
+        if prose_triggered:
+            hint = (
+                f"\n[System Loop Circuit-Breaker: You repeated nearly identical assistant text ({same_prose_n} consecutive turns) "
+                f"while calling the same tool. Tool execution is paused for this turn. Do NOT copy your previous sentence; "
+                f"read the latest tool output above, state the concrete new facts or exact error observed, and give the user a direct summary.]"
+            )
+        else:
+            hint = (
+                f"\n[System Loop Circuit-Breaker: Detected a repeating period-{detected_p} tool-call loop "
+                f"({eff_same_n} repeated calls) without progress. Tool execution is paused for this turn. "
+                f"Do NOT attempt to call tools; clearly summarize the tool output you already observed, "
+                f"what is failing or stuck, and the exact next step for the user.]"
+            )
     else:
         if isinstance(payload, dict):
             if float(payload.get("temperature", 0.6)) < 0.75:
                 payload["temperature"] = 0.75
-            if float(payload.get("presence_penalty", 0.0)) < 0.4:
-                payload["presence_penalty"] = 0.4
-        hint = (
-            f"\n[System Pivot Notice: Detected a repeating period-{detected_p} tool-call loop "
-            f"producing stagnant output. Do NOT repeat the same call again; inspect the prior "
-            f"tool output carefully, change parameters/strategy, or summarize what is blocking you.]"
-        )
+            if float(payload.get("presence_penalty", 0.0)) < 0.5:
+                payload["presence_penalty"] = 0.5
+        if prose_triggered:
+            hint = (
+                f"\n[System Anti-Repeat Pivot: You have repeated the exact same narration text {same_prose_n} consecutive turns "
+                f"while calling the same tool. Do NOT copy your previous message verbatim. Inspect the latest tool output above, "
+                f"state what specific new evidence/error you see, and either run a genuinely different action or stop and report to the user.]"
+            )
+        else:
+            hint = (
+                f"\n[System Pivot Notice: Detected a repeating period-{detected_p} tool-call loop "
+                f"producing stagnant output. Do NOT repeat the same call again; inspect the prior "
+                f"tool output carefully, change parameters/strategy, or summarize what is blocking you.]"
+            )
     if messages:
         last = messages[-1]
         if isinstance(last.get("content"), str):
             last["content"] = last["content"] + hint
         elif isinstance(last.get("content"), list):
             last["content"].append({"type": "text", "text": hint})
-    return f"lg=p{detected_p}{'_HARD' if hard_break else '_SOFT'}(n={eff_same_n})"
+    return detected_tag or f"lg=p{detected_p}{'_HARD' if hard_break else '_SOFT'}(n={eff_same_n})"
 
 
 def _check_uncached_media_budget(blobs: list[str], err_prefix: str, record_seen: bool = True) -> str | None:
