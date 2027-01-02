@@ -797,24 +797,21 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 if detected_p:
                     break
 
-    # Independent verbatim/near-verbatim assistant prose parroting catcher (including cross-tool prose parroting
-    # and early Turn-2 exact prose+tool double-repeat pivot!):
-    # KTV v9.30: Escalate 3 consecutive 100% IDENTICAL prose + 100% IDENTICAL tool call & args (`same_tail_n >= 3`)
-    # directly to HARD circuit-breaker (stops dead verbatim loops in 2 calls instead of 7!), while cross-tool prose
-    # parroting stays SOFT at n=3 and HARD at n=4.
+    # Independent verbatim/near-verbatim assistant prose parroting catcher (KTV v9.34):
+    # - 2 consecutive identical/near-identical >=24-char narration turns ALWAYS fires non-blocking Early Pivot
+    #   (even when tool command args differ slightly, e.g. 439 vs 436 toks!), stopping Turn 3 BEFORE it parrots!
+    # - 3 consecutive identical/near-identical >=24-char narration turns ALWAYS escalates to HARD circuit-breaker
+    #   (`tool_choice="none"`), guaranteeing 3+ identical status paragraphs can NEVER pile up in downstream UI!
     prose_triggered = False
     if same_prose_n >= 3:
-        prose_hard = same_prose_n >= 4 or (same_tail_n >= 3 and stag_n >= 2)
-        if not detected_p or (prose_hard and not hard_break):
+        if not detected_p or not hard_break:
             detected_p = 1
-            hard_break = hard_break or prose_hard
+            hard_break = True
             prose_triggered = True
-            detected_tag = f"lg=prose{'_HARD' if hard_break else '_SOFT'}(n={same_prose_n})"
+            detected_tag = f"lg=prose_HARD(n={same_prose_n})"
         elif detected_p:
             prose_triggered = True
-    elif same_prose_n >= 2 and same_tail_n >= 2:
-        # 2 consecutive 100% identical >=24-char prose + 100% identical tool call & args (same paging):
-        # fire non-blocking Early Pivot BEFORE Turn 3 repeats!
+    elif same_prose_n >= 2:
         if not detected_p:
             detected_p = 1
             prose_triggered = True
@@ -840,10 +837,13 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
             )
     else:
         if isinstance(payload, dict):
-            if float(payload.get("temperature", 0.6)) < 0.75:
+            cur_t = payload.get("temperature")
+            if float(0.6 if cur_t is None else cur_t) < 0.75:
                 payload["temperature"] = 0.75
-            if float(payload.get("presence_penalty", 0.0)) < 0.5:
-                payload["presence_penalty"] = 0.5
+            cur_pp = payload.get("presence_penalty")
+            min_pp = 0.6 if prose_triggered else 0.5
+            if float(0.0 if cur_pp is None else cur_pp) < min_pp:
+                payload["presence_penalty"] = min_pp
         if prose_triggered:
             hint = (
                 f"\n[System Anti-Repeat Pivot: You have repeated the exact same narration text {same_prose_n} consecutive turns. "

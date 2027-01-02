@@ -4388,6 +4388,23 @@ impl KtvLoadedRuntime {
 
         // 1. Prefer L1 Zero-Copy COW GDDR7 Pin using CUDA's exact unique-page `net_new_pages` check!
         // Shared pages across 64K/128K/192K checkpoints + Dual-Anchor are counted ONCE, preventing false self-eviction!
+        // KTV v9.34: If an active long session (e.g. 895K) fits within `max_cow_pages` (1.17M) but stale idle L1 pins
+        // (e.g. an earlier 718K session) leave < 262K free tokens, demote stale idle L1 pins FIRST so the active
+        // production session gets 75ms L1 COW instead of falling back to 3.4s L2 DDR5 reloads!
+        if max_cow_pages == 0 || need_pages <= max_cow_pages {
+            for _ in 0..TIER_L1_MAX_PINS {
+                let free_before = self.kv_pool_free_tokens();
+                if free_before >= 262_144 {
+                    break;
+                }
+                if !self.demote_one_l1_to_l2() {
+                    break;
+                }
+                if self.kv_pool_free_tokens() <= free_before {
+                    break;
+                }
+            }
+        }
         if self.kv_pool_free_tokens() >= 262_144 && (max_cow_pages == 0 || need_pages <= max_cow_pages) {
             while self.radix_cache.iter().filter(|e| matches!(e.tier, KvTier::VramCow(_))).count() >= TIER_L1_MAX_PINS {
                 if self.compact_single_child_l1_ancestors() {

@@ -738,6 +738,90 @@ impl SpecSurvivalProfile {
     }
 }
 
+/// KTV v9.34: Extract visible narration tokens (10..=160 toks) from the immediately preceding `<｜Assistant｜>` turn
+/// inside `prompt_ids` so `ActiveSlot` can break Turn-2 verbatim cross-turn parroting at the engine root (0 extra VRAM,
+/// zero touch on `<｜DSML｜>` tool calls, `<think>`, JSON schemas, or `T=0` deterministic turns!).
+fn extract_prev_assistant_prose_ids(
+    prompt_ids: &[u32],
+    asst_id: u32,
+    user_id: u32,
+    eos_id: u32,
+    think_close_id: u32,
+    dsml_id: u32,
+) -> (Vec<u32>, bool) {
+    if prompt_ids.len() < 32 {
+        return (Vec::new(), false);
+    }
+    let search_end = prompt_ids.len().saturating_sub(8);
+    let search_start = search_end.saturating_sub(16_384);
+    let Some(rel_asst) = prompt_ids[search_start..search_end].iter().rposition(|&t| t == asst_id) else {
+        return (Vec::new(), false);
+    };
+    let mut start = search_start + rel_asst + 1;
+    let scan_lim = (start + 4096).min(search_end);
+    for pos in start..scan_lim {
+        let t = prompt_ids[pos];
+        if t == think_close_id {
+            start = pos + 1;
+            break;
+        }
+        if t == dsml_id || t == eos_id || t == user_id || t == asst_id {
+            break;
+        }
+    }
+    let mut end = start;
+    let mut stopped_at_dsml = false;
+    let max_end = (start + 160).min(search_end);
+    while end < max_end {
+        let t = prompt_ids[end];
+        if t == dsml_id {
+            stopped_at_dsml = true;
+            break;
+        }
+        if t == eos_id || t == user_id || t == asst_id {
+            break;
+        }
+        end += 1;
+    }
+    let prose = &prompt_ids[start..end];
+    if prose.len() < 10 {
+        return (Vec::new(), stopped_at_dsml);
+    }
+    (prose.to_vec(), stopped_at_dsml)
+}
+
+/// KTV v9.34: Detect verbatim or 1..3-token shifted opening-clause parroting of the prior assistant turn.
+fn is_parroting_prev_prose(gen_slice: &[u32], prev_prose: &[u32]) -> bool {
+    if prev_prose.len() < 10 || gen_slice.len() < 6 {
+        return false;
+    }
+    let cmp_n = gen_slice.len().min(prev_prose.len()).min(24);
+    let exact_pos = (0..cmp_n).filter(|&k| gen_slice[k] == prev_prose[k]).count();
+    if exact_pos >= 6 {
+        return true;
+    }
+    if gen_slice.len() >= 8 {
+        let head = &gen_slice[..gen_slice.len().min(20)];
+        for shift in 1..=3usize {
+            if shift + 6 <= head.len() && head[shift..shift + 6] == prev_prose[..6] {
+                return true;
+            }
+            if shift + 6 <= prev_prose.len() && head[..6] == prev_prose[shift..shift + 6] {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum PenHistSel {
+    Full,
+    GenFrom(usize),
+    PrevProse,
+}
+
 #[cfg(target_os = "linux")]
 struct ActiveSlot {
     slot_id: i32,
@@ -766,6 +850,8 @@ struct ActiveSlot {
     aborted_by_client: bool,
     numerical_fault: bool,
     answer_runaway: AnswerRunawayDetector,
+    prev_asst_prose: Vec<u32>,
+    prev_asst_was_tool: bool,
     grammar: Option<JsonFsm>,
     prefix_cached_tokens: usize,
     prefill_ms: f64,
@@ -935,6 +1021,11 @@ impl ActiveSlot {
         prefill_ms: f64,
         struct_vocab: Arc<StructVocabMap>,
         numeric_vocab: Arc<NumericDigitVocab>,
+        asst_tok_id: u32,
+        user_tok_id: u32,
+        eos_id: u32,
+        think_close_id: u32,
+        dsml_tok_id: u32,
     ) -> Self {
         // KTV v9.33: Clamp max_tokens to exact remaining context room so history allocation,
         // thinking budget, and speculative decode NEVER overshoot `max_seq_len` or starve visible output!
@@ -942,6 +1033,14 @@ impl ActiveSlot {
         if job.max_tokens > ctx_room {
             job.max_tokens = ctx_room;
         }
+        let (prev_asst_prose, prev_asst_was_tool) = extract_prev_assistant_prose_ids(
+            &job.prompt_ids,
+            asst_tok_id,
+            user_tok_id,
+            eos_id,
+            think_close_id,
+            dsml_tok_id,
+        );
         let mut history = Vec::with_capacity(job.prompt_ids.len() + job.max_tokens + 16);
         history.extend_from_slice(&job.prompt_ids);
         // KTV v9.15: Bound SAM + KtvStructuralPredictor seeding to the most recent 64K prompt tokens!
@@ -1004,6 +1103,8 @@ impl ActiveSlot {
             aborted_by_client: false,
             numerical_fault: false,
             answer_runaway: AnswerRunawayDetector::new(),
+            prev_asst_prose,
+            prev_asst_was_tool,
             grammar,
             prefix_cached_tokens,
             prefill_ms,
@@ -1020,11 +1121,9 @@ impl ActiveSlot {
             total_misses: 0,
         }
     }
-    /// KTV v9.27: Output-Only Adaptive Anti-Spiral Damping.
-    /// Zero overhead (0.000ms) on healthy stochastic/deterministic turns and NEVER touches T=0 or prompt tokens.
-    /// Only activates when the client left default penalties AND generated visible prose begins spiraling,
-    /// applying gentle output-only penalties (`&history[prompt_len..]`) and pausing SAM echo-drafting!
-    fn effective_decode_sampling(&self) -> (SamplingParams, &[u32], bool) {
+    /// KTV v9.27 + v9.34: Output-Only Anti-Spiral Damping & Laser-Scoped Cross-Turn Anti-Parroting.
+    /// Zero overhead (0.000ms) on healthy/short/T=0 turns and NEVER touches `<think>`, JSON schemas, or `<｜DSML｜>` tool args!
+    fn effective_decode_sampling(&self) -> (SamplingParams, PenHistSel, bool) {
         let p = &self.job.params;
         let user_default_pen = p.presence_penalty.abs() <= 1e-6
             && p.frequency_penalty.abs() <= 1e-6
@@ -1035,17 +1134,36 @@ impl ActiveSlot {
             && !self.in_thinking
             && self.grammar.is_none()
             && p.temperature > 0.05
-            && self.answer_runaway.spiral_damping
-            && gen_slice.len() >= 16
         {
-            let mut adj = p.clone();
-            adj.presence_penalty = 0.35;
-            adj.frequency_penalty = 0.45;
-            adj.repetition_penalty = 1.08;
-            (adj, gen_slice, true)
-        } else {
-            (p.clone(), self.history.as_slice(), false)
+            if self.answer_runaway.spiral_damping && gen_slice.len() >= 16 {
+                let mut adj = p.clone();
+                adj.presence_penalty = 0.35;
+                adj.frequency_penalty = 0.45;
+                adj.repetition_penalty = 1.08;
+                return (adj, PenHistSel::GenFrom(prompt_len), true);
+            }
+            if !self.prev_asst_prose.is_empty() && gen_slice.len() < 96 {
+                let vis_tail = &self.emitted_text[self.answer_text_start.min(self.emitted_text.len())..];
+                let in_dsml_tool = vis_tail.contains("<｜DSML｜") || vis_tail.contains("<|DSML|");
+                if !in_dsml_tool {
+                    // Tier 2 (Any length): Verbatim opening-clause echo detected -> break mid-clause immediately!
+                    if is_parroting_prev_prose(gen_slice, &self.prev_asst_prose) {
+                        let mut adj = p.clone();
+                        adj.presence_penalty = 1.25;
+                        adj.repetition_penalty = 1.15;
+                        return (adj, PenHistSel::PrevProse, true);
+                    }
+                    // Tier 1 (>=131K multi-turn tool sessions): Gentle anti-echo ONLY on Turn k-1's visible narration
+                    // breaks induction-head Turn-2 parroting on Token 1..3 while keeping full D-Spark speed!
+                    if self.prev_asst_was_tool && prompt_len >= 131_072 && gen_slice.len() < 80 {
+                        let mut adj = p.clone();
+                        adj.presence_penalty = 0.45;
+                        return (adj, PenHistSel::PrevProse, false);
+                    }
+                }
+            }
         }
+        (p.clone(), PenHistSel::Full, false)
     }
 
     /// Emit a token to the client; returns `true` if this slot should terminate!
@@ -1702,7 +1820,9 @@ fn spawn_continuous_batch_engine(
             let eos_id = tokenizer.token_to_id.get("<｜end▁of▁sentence｜>").copied().unwrap_or(1);
             let sys_tok_id = tokenizer.token_to_id.get("<｜System｜>").copied().unwrap_or(128799);
             let user_tok_id = tokenizer.token_to_id.get("<｜User｜>").copied().unwrap_or(128803);
+            let asst_tok_id = tokenizer.token_to_id.get("<｜Assistant｜>").copied().unwrap_or(128804);
             let think_close_id = tokenizer.token_to_id.get("</think>").copied().unwrap_or(128822);
+            let dsml_tok_id = tokenizer.token_to_id.get("｜DSML｜").copied().unwrap_or(128825);
             let mut vocab_grammar = VocabGrammarIndex::build(&tokenizer, eos_id);
             let struct_vocab = Arc::new(StructVocabMap::from_token_pieces(tokenizer.id_to_token.len(), |id| {
                 let mut b = Vec::with_capacity(8);
@@ -2033,7 +2153,7 @@ fn spawn_continuous_batch_engine(
                                 for (idx, job) in jobs.into_iter().enumerate() {
                                     let sid = sids[idx];
                                     let mut ft = first_toks[idx];
-                                    let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                    let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab), asst_tok_id, user_tok_id, eos_id, think_close_id, dsml_tok_id);
                                     let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                         || (slot.history.len() + 1 >= rt.max_seq_len);
                                     if done {
@@ -2053,7 +2173,7 @@ fn spawn_continuous_batch_engine(
                                         let sid = sids[idx];
                                         match rt.prefill_slot_vl_ex(sid, &job.prompt_ids, &[], None, job.lora_scale, &job.params, job.seed) {
                                             Ok((mut ft, cached_len, p_ms, _)) => {
-                                                let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_len, p_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                                let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_len, p_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab), asst_tok_id, user_tok_id, eos_id, think_close_id, dsml_tok_id);
                                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                                 if done {
@@ -2233,7 +2353,7 @@ fn spawn_continuous_batch_engine(
                         }
                         match rt.prefill_slot_vl_ex(slot_id, &job.prompt_ids, &image_spans, pin_hint, job.lora_scale, &job.params, job.seed) {
                             Ok((mut first_tok, prefix_cached, prefill_ms, _st)) => {
-                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, rt.max_seq_len, prefix_cached, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, rt.max_seq_len, prefix_cached, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab), asst_tok_id, user_tok_id, eos_id, think_close_id, dsml_tok_id);
                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                 if done {
@@ -2341,7 +2461,7 @@ fn spawn_continuous_batch_engine(
                                 } else { k += 1; }
                             }
                             let prefill_ms = ps.t_prefill.elapsed().as_secs_f64() * 1e3;
-                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, rt.max_seq_len, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, rt.max_seq_len, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab), asst_tok_id, user_tok_id, eos_id, think_close_id, dsml_tok_id);
                             let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                 || (slot.history.len() + 1 >= rt.max_seq_len);
                             if done {
@@ -2428,11 +2548,7 @@ fn spawn_continuous_batch_engine(
                     } else {
                         (remain, false)
                     };
-                    let (eff_params, pen_hist_len_off, spiral_damp) = {
-                        let (ep, ph, sd) = s.effective_decode_sampling();
-                        let off = s.history.len().saturating_sub(ph.len());
-                        (ep, off, sd)
-                    };
+                    let (eff_params, pen_sel, spiral_damp) = s.effective_decode_sampling();
                     let allow_spec = s.forced_close_cooldown == 0 && !in_think_hard_edge && !spiral_damp;
                     if s.forced_close_cooldown > 0 { s.forced_close_cooldown -= 1; }
                     let eff_gamma = if spiral_damp {
@@ -2496,10 +2612,15 @@ fn spawn_continuous_batch_engine(
                     } else {
                         None
                     };
+                    let pen_hist_slice: &[u32] = match pen_sel {
+                        PenHistSel::Full => &s.history,
+                        PenHistSel::GenFrom(off) => &s.history[off..],
+                        PenHistSel::PrevProse => &s.prev_asst_prose,
+                    };
                     let step_res = rt.decode_single_slot_spec_step(
                         s.slot_id,
                         &s.history,
-                        &s.history[pen_hist_len_off..],
+                        pen_hist_slice,
                         s.next_tok,
                         s.job.lora_scale,
                         eff_gamma,
@@ -2851,7 +2972,12 @@ fn spawn_continuous_batch_engine(
                     let mut eff_params_owned: Vec<SamplingParams> = Vec::with_capacity(b);
                     let mut pen_histories: Vec<&[u32]> = Vec::with_capacity(b);
                     for s in &active {
-                        let (ep, ph, _) = s.effective_decode_sampling();
+                        let (ep, pen_sel, _) = s.effective_decode_sampling();
+                        let ph: &[u32] = match pen_sel {
+                            PenHistSel::Full => s.history.as_slice(),
+                            PenHistSel::GenFrom(off) => &s.history[off..],
+                            PenHistSel::PrevProse => s.prev_asst_prose.as_slice(),
+                        };
                         eff_params_owned.push(ep);
                         pen_histories.push(ph);
                     }
@@ -7424,7 +7550,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.33","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.34","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -9297,6 +9423,23 @@ mod wave12k_dsml_tests {
         assert!(ttcs[0].1.contains("echo ok"));
         assert!(has_fffd_collapse(&"\u{FFFD}".repeat(16)));
         assert!(!has_fffd_collapse("Normal UTF-8 中文 text with 1 \u{FFFD} char"));
+
+        // KTV v9.34: Previous assistant visible-prose extractor + verbatim/shifted parroting detector
+        let (asst_id, user_id, eos_id, tc_id, dsml_id) = (128804u32, 128803u32, 1u32, 128822u32, 128825u32);
+        let mut fake_prompt = vec![100u32; 40];
+        fake_prompt.push(asst_id);
+        fake_prompt.extend_from_slice(&[500, 501, tc_id]); // prior <think>...</think>
+        let prev_narration: Vec<u32> = (1001..=1020).collect();
+        fake_prompt.extend_from_slice(&prev_narration);
+        fake_prompt.extend_from_slice(&[dsml_id, 700, 701, 702, user_id, 800, 801, asst_id, tc_id]);
+        let (extracted, was_tool) = extract_prev_assistant_prose_ids(&fake_prompt, asst_id, user_id, eos_id, tc_id, dsml_id);
+        assert!(was_tool);
+        assert_eq!(extracted, prev_narration);
+        assert!(is_parroting_prev_prose(&prev_narration[..8], &extracted));
+        let shifted = vec![999u32, 1001, 1002, 1003, 1004, 1005, 1006, 1007];
+        assert!(is_parroting_prev_prose(&shifted, &extracted));
+        let fresh: Vec<u32> = (2001..=2015).collect();
+        assert!(!is_parroting_prev_prose(&fresh, &extracted));
     }
 
     #[test]
