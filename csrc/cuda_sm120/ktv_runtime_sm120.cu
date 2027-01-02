@@ -5183,6 +5183,7 @@ __global__ void k_write_comp_kv_nvfp4_paged(
     uint8_t q_odd = (uint8_t)__shfl_xor_sync(0xFFFFFFFFu, (unsigned int)q, 1);
 
     int ppage = page_tbl[ksrc_page_idx(ksrc, g_abs)];
+    if (ppage < 0) return;
     int sp = ksrc_slot_in_page(ksrc, g_abs);
     size_t slot_flat = (size_t)ppage * KV_PAGE_SLOTS + (size_t)sp;
     if ((d & 1) == 0) {
@@ -5228,6 +5229,7 @@ __global__ void k_write_idx_k_mxfp4_paged(
     uint8_t q_odd = (uint8_t)__shfl_xor_sync(0xFFFFFFFFu, (unsigned int)q, 1);
 
     int ppage = page_tbl[ksrc_page_idx(ksrc, g_abs)];
+    if (ppage < 0) return;
     int sp = ksrc_slot_in_page(ksrc, g_abs);
     size_t slot_flat = (size_t)ppage * KV_PAGE_SLOTS + (size_t)sp;
     if ((d & 1) == 0) {
@@ -5274,6 +5276,7 @@ __global__ void k_write_comp_kv_nvfp4_multi(
 
     const int32_t* pt = page_tbls + (size_t)sid * max_pages_per_seq;
     int ppage = pt[ksrc_page_idx(ksrc, g_abs)];
+    if (ppage < 0) return;
     int sp = ksrc_slot_in_page(ksrc, g_abs);
     size_t slot_flat = (size_t)ppage * KV_PAGE_SLOTS + (size_t)sp;
     if ((d & 1) == 0) pool_comp_w[slot_flat * 256 + (d >> 1)] = (uint8_t)(q | (q_odd << 4));
@@ -5318,6 +5321,7 @@ __global__ void k_write_idx_k_mxfp4_multi(
 
     const int32_t* pt = page_tbls + (size_t)sid * max_pages_per_seq;
     int ppage = pt[ksrc_page_idx(ksrc, g_abs)];
+    if (ppage < 0) return;
     int sp = ksrc_slot_in_page(ksrc, g_abs);
     size_t slot_flat = (size_t)ppage * KV_PAGE_SLOTS + (size_t)sp;
     if ((d & 1) == 0) pool_idx_w[slot_flat * 64 + (d >> 1)] = (uint8_t)(q | (q_odd << 4));
@@ -13594,7 +13598,7 @@ struct KtvRuntime {
     uint16_t* h_ms_route_ids_pin = nullptr;   /* KTV v2.8 pinned [MAX_MS_TOKENS * DS_TOP_K] for 0-stall C=2..64 async route! */
     uint8_t*  h_ms_route_cpu_pin = nullptr;
     float*    h_ms_route_w_pin   = nullptr;
-    int32_t*  h_ms_meta_pin      = nullptr;   /* KTV v8.9a: Pinned [12 * MAX_MS_TOKENS] for 0-stall C=16 metadata/rollback/MTP H2D! */
+    int32_t*  h_ms_meta_pin      = nullptr;   /* KTV v9.28: Pinned [28 * MAX_MS_TOKENS] with per-ksrc disjoint async H2D slices! */
     MsHotGroupGpu* h_ms_hot_groups_pin = nullptr;
     MsHotGroupGpu* d_ms_hot_groups = nullptr;
     KtvEngramTileFn engram_async_cb = nullptr;
@@ -18909,6 +18913,8 @@ KtvRuntime* ktv_rt_create(
     rt->d_kv_pool_idx_w  = gpu_zalloc_u8((size_t)rt->pool_pages * KV_PAGE_SLOTS * 64);
     rt->d_kv_pool_idx_s  = gpu_zalloc_u8((size_t)rt->pool_pages * KV_PAGE_SLOTS * 4);
     rt->d_page_tables    = (int32_t*)gpu_zalloc((size_t)MAX_KV_SLOTS * rt->max_pages_per_seq * sizeof(int32_t));
+    /* KTV v9.28: Initialize unused page table entries to -1 (never 0) so OOB lookups can never alias physical page 0! */
+    cudaMemset(rt->d_page_tables, 0xFF, (size_t)MAX_KV_SLOTS * rt->max_pages_per_seq * sizeof(int32_t));
     rt->free_page_stack.reserve(rt->pool_pages);
     rt->page_refcnt.assign((size_t)rt->pool_pages, 0u);
     rt->cow_page_pin_cnt.assign((size_t)rt->pool_pages, 0u);
@@ -18936,6 +18942,7 @@ KtvRuntime* ktv_rt_create(
         rt->d1_kv_pool_comp_w  = (uint8_t*)g1_zalloc((size_t)rt->pool_pages * KV_PAGE_SLOTS * 256);
         rt->d1_kv_pool_comp_s  = (uint8_t*)g1_zalloc((size_t)rt->pool_pages * KV_PAGE_SLOTS * 32);
         rt->d1_page_tables     = (int32_t*)g1_zalloc((size_t)MAX_KV_SLOTS * rt->max_pages_per_seq * sizeof(int32_t));
+        cudaMemset(rt->d1_page_tables, 0xFF, (size_t)MAX_KV_SLOTS * rt->max_pages_per_seq * sizeof(int32_t));
         rt->d1_win_kv_bf16     = (__nv_bfloat16*)g1_zalloc((size_t)MAX_KV_SLOTS * num_layers * DS_WIN_SIZE * DS_HEAD_DIM * 2);
         rt->d1_win_kv_bak_bf16 = (__nv_bfloat16*)g1_zalloc((size_t)num_layers * KTV_MAX_SPEC_TOKENS * DS_HEAD_DIM * 2);
         rt->d1_ms_win_bak_bf16 = (__nv_bfloat16*)g1_zalloc((size_t)MAX_KV_SLOTS * num_layers * MAX_MS_SPEC_W * DS_HEAD_DIM * 2);
@@ -18944,7 +18951,8 @@ KtvRuntime* ktv_rt_create(
         rt->d1_q               = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * (DS_HEADS / 2) * DS_HEAD_DIM * 4);
         rt->d1_o               = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * (DS_HEADS / 2) * DS_HEAD_DIM * 4);
         rt->d1_omid            = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * 4096 * 4);
-        rt->d1_attn_s_f32      = (float*)g1_zalloc(18ULL * 1024 * 1024);
+        /* KTV v9.28: 24 MiB split-K scratch on GPU 1 (max needed: 16.06 MiB for M=16/SPLITS=16 or M=64/SPLITS=4; 1.5x margin!) */
+        rt->d1_attn_s_f32      = (float*)g1_zalloc(24ULL * 1024 * 1024);
         rt->d1_attn_out        = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * DS_HIDDEN * 4);
         rt->d1_qr              = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * DS_Q_LORA * 4);
         rt->d1_kv              = (float*)g1_zalloc((size_t)MAX_BATCH_CHUNK * DS_HEAD_DIM * 4);
@@ -19150,7 +19158,7 @@ KtvRuntime* ktv_rt_create(
     cudaHostAlloc(&rt->h_ms_route_ids_pin, MAX_MS_TOKENS * DS_TOP_K * sizeof(uint16_t), cudaHostAllocDefault);
     cudaHostAlloc(&rt->h_ms_route_cpu_pin, MAX_MS_TOKENS * DS_TOP_K * sizeof(uint8_t), cudaHostAllocDefault);
     cudaHostAlloc(&rt->h_ms_route_w_pin,   MAX_MS_TOKENS * DS_TOP_K * sizeof(float), cudaHostAllocDefault);
-    cudaHostAlloc(&rt->h_ms_meta_pin, 12 * MAX_MS_TOKENS * sizeof(int32_t), cudaHostAllocPortable);
+    cudaHostAlloc(&rt->h_ms_meta_pin, 28 * MAX_MS_TOKENS * sizeof(int32_t), cudaHostAllocPortable);
     cudaHostAlloc(&rt->h_ms_hot_groups_pin, DS_EXPERTS * sizeof(MsHotGroupGpu), cudaHostAllocMapped);
     cudaHostGetDevicePointer(&rt->d_ms_hot_groups_map, rt->h_ms_hot_groups_pin, 0);
     cudaMalloc(&rt->d_ms_hot_groups, DS_EXPERTS * sizeof(MsHotGroupGpu));
@@ -19704,7 +19712,22 @@ void ktv_rt_slot_reset(KtvRuntime* rt, int slot_id) {
             }
         }
     }
+    size_t old_n_pages = rt->slot_pages[slot_id].size();
     rt->slot_pages[slot_id].clear();
+    if (old_n_pages > 0) {
+        cudaMemsetAsync(
+            rt->d_page_tables + (size_t)slot_id * rt->max_pages_per_seq,
+            0xFF, old_n_pages * sizeof(int32_t), 0
+        );
+        if (rt->tp2_attn_enabled && rt->d1_page_tables) {
+            cudaSetDevice(1);
+            cudaMemsetAsync(
+                rt->d1_page_tables + (size_t)slot_id * rt->max_pages_per_seq,
+                0xFF, old_n_pages * sizeof(int32_t), rt->gpu1_stream
+            );
+            cudaSetDevice(0);
+        }
+    }
     cudaMemset(
         rt->d_win_kv_bf16 + (size_t)slot_id * rt->num_layers * DS_WIN_SIZE * DS_HEAD_DIM,
         0, (size_t)rt->num_layers * DS_WIN_SIZE * DS_HEAD_DIM * 2
@@ -22934,8 +22957,10 @@ static int slot_forward_batch_internal(
 
         __nv_bfloat16* win_base = slot_win_kv_ptr(rt, slot_id, L);
         int prev_win = (start_pos < DS_WIN_SIZE) ? start_pos : DS_WIN_SIZE;
-        const bool use_direct_tree_splitk = is_tree && (m_tokens <= 16) && (rt->d_attn_s_f32 != nullptr);
-        const bool use_direct_lin_splitk  = (!is_tree) && (m_tokens <= KTV_MAX_SPEC_TOKENS) && (rt->d_attn_s_f32 != nullptr);
+        const bool use_direct_tree_splitk = is_tree && (m_tokens <= 16) && (rt->d_attn_s_f32 != nullptr) && (!rt->tp2_attn_enabled || rt->d1_attn_s_f32 != nullptr);
+        /* KTV v9.28: Strictly bound linear split-K to m_tokens <= 32 (<=16.06 MiB GPU1 / <=32.13 MiB GPU0);
+         * m_tokens > 32 uses zero-scratch k_flashmla_sparse_mma_sm120 Tensor-Core prefill (eliminates d1_attn_s_f32 UVA overflow!). */
+        const bool use_direct_lin_splitk  = (!is_tree) && (m_tokens <= 32) && (rt->d_attn_s_f32 != nullptr) && (!rt->tp2_attn_enabled || rt->d1_attn_s_f32 != nullptr);
         if (use_direct_tree_splitk) {
             /* KTV v6.0 Wave 10A: Zero-Copy Direct Circular BF16 SWA Ring Read (0 128-tok expansion, only save m_tokens BF16!) */
             size_t nt_kv = (size_t)m_tokens * DS_HEAD_DIM;
@@ -31035,11 +31060,13 @@ int ktv_rt_decode_multi_slot_spec(
                 }
             }
 
-            /* KTV v2.5 + v8.9a: Pinned Batched Multi-Slot CSA2 Indexer & Compressed KV Writes (0 pageable sync!) */
-            int32_t* h_prod_src  = rt->h_ms_meta_pin + 7  * MAX_MS_TOKENS;
-            int32_t* h_prod_sids = rt->h_ms_meta_pin + 8  * MAX_MS_TOKENS;
-            int32_t* h_prod_gabs = rt->h_ms_meta_pin + 9  * MAX_MS_TOKENS;
-            int32_t* h_prod_rpos = rt->h_ms_meta_pin + 10 * MAX_MS_TOKENS;
+            /* KTV v2.5 + v8.9a + v9.28: Per-ksrc disjoint pinned H2D slices (ksrc=0..3) so async H2D on L=2/8/14
+             * can NEVER race with L=20 (ratio=1) overwriting h_prod_gabs before GPU DMA completes! */
+            const size_t ksrc_slice_off = (12ULL + (size_t)ksrc * 4ULL) * MAX_MS_TOKENS;
+            int32_t* h_prod_src  = rt->h_ms_meta_pin + ksrc_slice_off + 0 * MAX_MS_TOKENS;
+            int32_t* h_prod_sids = rt->h_ms_meta_pin + ksrc_slice_off + 1 * MAX_MS_TOKENS;
+            int32_t* h_prod_gabs = rt->h_ms_meta_pin + ksrc_slice_off + 2 * MAX_MS_TOKENS;
+            int32_t* h_prod_rpos = rt->h_ms_meta_pin + ksrc_slice_off + 3 * MAX_MS_TOKENS;
             int n_prod = 0;
             if (is_ksrc) {
                 for (int t = 0; t < total_M; ++t) {

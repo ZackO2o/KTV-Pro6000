@@ -492,13 +492,18 @@ impl AnswerRunawayDetector {
                 }
             }
         }
-        /* KTV v9.27: Early 256/384-token low-entropy paraphrase spiral detector (<30.7% unique 3-grams; normal prose >72%):
-         * Stops word-salad degeneration at ~256..384 tokens instead of letting 2,000+ tokens pollute client history! */
-        if !in_code_block && self.pos >= 256 && (self.pos & 15) == 0 {
-            if self.ring_len >= 256 && compute_uniq3_tail(&self.ring384, self.ring_head, 256, 78) < 78 {
-                return true;
-            }
-            if self.ring_len == 384 && compute_uniq3_tail(&self.ring384, self.ring_head, 384, 112) < 112 {
+        /* KTV v9.27 + v9.28: Early 256/384-token low-entropy paraphrase spiral detector (<30.7% unique 3-grams; normal prose >72%):
+         * Stops word-salad degeneration at ~256..384 tokens instead of letting 2,000+ tokens pollute client history!
+         * Also breaks catastrophic collapse (<14.1% unique 3-grams over 256 tokens) even inside unclosed DSML/code blocks. */
+        if self.pos >= 256 && (self.pos & 15) == 0 {
+            if !in_code_block {
+                if self.ring_len >= 256 && compute_uniq3_tail(&self.ring384, self.ring_head, 256, 78) < 78 {
+                    return true;
+                }
+                if self.ring_len == 384 && compute_uniq3_tail(&self.ring384, self.ring_head, 384, 112) < 112 {
+                    return true;
+                }
+            } else if self.ring_len >= 256 && compute_uniq3_tail(&self.ring384, self.ring_head, 256, 36) < 36 {
                 return true;
             }
         }
@@ -1045,8 +1050,18 @@ impl ActiveSlot {
             let in_dsml_tool = vis_tail.rfind("<｜DSML｜").map_or(false, |op| {
                 !vis_tail[op..].contains("</｜DSML｜ calls>") && !vis_tail[op..].contains("</｜DSML｜function_calls>")
             });
+            // KTV v9.28: Runaway UTF-8 replacement-char (`\u{FFFD}`) collapse guard (even inside unclosed DSML/code blocks!)
+            let fffd_collapse = vis_tail.len() >= 24 && (self.generated_count & 3) == 0 && {
+                let mut fffd_cnt = 0usize;
+                for ch in vis_tail.chars().rev().take(64) {
+                    if ch == '\u{FFFD}' {
+                        fffd_cnt += 1;
+                    }
+                }
+                fffd_cnt >= 12
+            };
             let in_structured = self.grammar.is_some() || in_dsml_tool || (vis_tail.matches("```").count() & 1) == 1;
-            if !suppress_emit && self.answer_runaway.observe(*tok, in_structured, self.job.max_tokens) {
+            if !suppress_emit && (fffd_collapse || self.answer_runaway.observe(*tok, in_structured, self.job.max_tokens)) {
                 self.loop_break = true;
                 self.stopped_by_stop_seq = true;
                 return true;
@@ -6935,7 +6950,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.27","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.28","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -9015,6 +9030,26 @@ mod wave12k_dsml_tests {
             let tok = if step % 7 == 0 { 42 } else { 2000 + (step as u32 * 37) % 1500 };
             assert!(!det3.observe(tok, false, 8192), "healthy prose must never false-trigger at step={step}");
             assert!(!det3.spiral_damping, "healthy prose must never trigger spiral damping at step={step}");
+        }
+
+        // 4. KTV v9.28: Catastrophic collapse (<14.1% unique 3-grams) inside unclosed DSML/code block (`in_code_block = true`) MUST break at <=272 tokens,
+        //    while legitimate repetitive structured code/tool payloads (>30% unique 3-grams) MUST NEVER false-trigger!
+        let mut det4 = AnswerRunawayDetector::new();
+        let mut b4 = None;
+        for step in 0..400usize {
+            let tok = [501u32, 502, 501, 503, 502, 501, 504][step % 7];
+            if det4.observe(tok, true, 8192) {
+                b4 = Some(step);
+                break;
+            }
+        }
+        assert!(b4.is_some() && b4.unwrap() <= 272, "unclosed DSML catastrophic collapse must break <=272: b4={b4:?}");
+
+        let mut det5 = AnswerRunawayDetector::new();
+        for step in 0..1000usize {
+            // Legitimate structured code/JSON with ~50% unique 3-grams (e.g. repeated keys with distinct values)
+            let tok = if step % 2 == 0 { 800 + (step as u32 % 16) } else { 9000 + step as u32 };
+            assert!(!det5.observe(tok, true, 8192), "healthy structured tool/code must never false-trigger at step={step}");
         }
     }
 }

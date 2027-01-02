@@ -3542,7 +3542,7 @@ impl KtvLoadedRuntime {
 
     /// KTV v5.0 TierKV: Mount persistent SHA-256/HMAC authenticated L3 NVMe KV store and re-hydrate index!
     pub fn enable_nvme_kvstore(&mut self, dir: &Path, max_gb: u64, kv_salt: u64) -> io::Result<usize> {
-        let mut fp = 0x517cc1b727220a95u64;
+        let mut fp = 0x517cc1b727220a95u64 ^ 0x4B54_565F_5639_3238u64; /* KTV v9.28 clean KV format epoch */
         for b in self.model_dir.to_string_lossy().as_bytes() {
             fp = fp.wrapping_mul(0x100000001b3).wrapping_add(*b as u64);
         }
