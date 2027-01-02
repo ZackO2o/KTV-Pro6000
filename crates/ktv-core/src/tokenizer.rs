@@ -88,6 +88,90 @@ impl MsgTokenCache {
         None
     }
 
+    /// KTV v9.32 (LEAN_PAST): Byte-exact incremental prefix lookup for long growing messages (>= 16 KiB).
+    /// Finds the longest cached entry sharing a >=4 KiB prefix up to a safe `\n` pre-tokenizer boundary
+    /// (verified via exact decoded byte-length sum so BPE tokens are 100% bit-identical to full encode!).
+    fn get_prefix_cut<F>(&self, with_dsml: bool, text: &str, mut tok_byte_len: F) -> Option<(usize, Vec<u32>)>
+    where
+        F: FnMut(u32) -> usize,
+    {
+        let tb = text.as_bytes();
+        if tb.len() < 16_384 {
+            return None;
+        }
+        let mut best_ent: Option<&CachedMsgTokens> = None;
+        let mut best_same = 0usize;
+        for ent in self.ring.iter().rev().take(24) {
+            if ent.with_dsml != with_dsml || ent.text.len() < 8_192 {
+                continue;
+            }
+            let eb = ent.text.as_bytes();
+            if eb[..64] != tb[..64] {
+                continue;
+            }
+            let lim = eb.len().min(tb.len());
+            let mut same = 64usize;
+            while same + 256 <= lim && eb[same..same + 256] == tb[same..same + 256] {
+                same += 256;
+            }
+            while same < lim && eb[same] == tb[same] {
+                same += 1;
+            }
+            if same > best_same {
+                best_same = same;
+                best_ent = Some(ent);
+                if same == tb.len() {
+                    break;
+                }
+            }
+        }
+        let ent = best_ent?;
+        if best_same < 4_096 {
+            return None;
+        }
+        // Find the last safe line boundary strictly before `best_same` followed by optional spaces/tabs + visible ASCII
+        let mut cut = 0usize;
+        let mut pos = best_same;
+        while pos >= 4_096 {
+            if tb[pos - 1] == b'\n' {
+                let mut at = pos;
+                while at < best_same && (tb[at] == b' ' || tb[at] == b'\t') {
+                    at += 1;
+                }
+                if at < best_same && tb[at] > b' ' && tb[at] < 127 && text.is_char_boundary(pos) {
+                    cut = pos;
+                    break;
+                }
+            }
+            pos -= 1;
+        }
+        if cut == 0 {
+            return None;
+        }
+        // Sum token byte lengths (from end if cut > half, else from start) and verify exact alignment `byte_acc == cut`
+        let n_toks = ent.ids.len();
+        let mut k = 0usize;
+        let mut byte_acc = 0usize;
+        if cut > ent.text.len() / 2 {
+            byte_acc = ent.text.len();
+            k = n_toks;
+            while k > 0 && byte_acc > cut {
+                k -= 1;
+                byte_acc = byte_acc.saturating_sub(tok_byte_len(ent.ids[k]));
+            }
+        } else {
+            while k < n_toks && byte_acc < cut {
+                byte_acc += tok_byte_len(ent.ids[k]);
+                k += 1;
+            }
+        }
+        if byte_acc == cut && k > 0 {
+            Some((cut, ent.ids[..k].to_vec()))
+        } else {
+            None
+        }
+    }
+
     fn insert(&mut self, with_dsml: bool, text: &str, ids: &[u32]) {
         let entry_bytes = text.len() + ids.len() * 4;
         if entry_bytes > Self::MAX_BYTES / 4 {
@@ -333,15 +417,38 @@ impl KtvTokenizer {
     /// (never injects user text as special control tokens).
     /// KTV v9.17: Zero-clone integer-pair BPE (`Vec<u32>` + `u64` merge keys) + bounded byte-exact
     /// per-message cache delivers 10x faster cold BPE and <1ms warm 352K-784K multi-turn tokenization!
+    #[inline]
+    fn token_decoded_byte_len(&self, id: u32) -> usize {
+        if let Some(tok) = self.id_to_token.get(id as usize) {
+            if self.added_token_ids.contains(&id) || self.special_tokens.contains_key(tok) {
+                tok.len()
+            } else {
+                tok.chars().count()
+            }
+        } else {
+            0
+        }
+    }
+
     pub fn encode_literal(&self, text: &str) -> Vec<u32> {
+        let mut prefix_hit: Option<(usize, Vec<u32>)> = None;
         if text.len() >= 128 {
             if let Ok(guard) = self.msg_cache.lock() {
                 if let Some(hit) = guard.get(false, text) {
                     return hit;
                 }
+                if text.len() >= 16_384 {
+                    prefix_hit = guard.get_prefix_cut(false, text, |id| self.token_decoded_byte_len(id));
+                }
             }
         }
-        let ids = self.encode_literal_uncached(text);
+        let ids = if let Some((cut, mut pref)) = prefix_hit {
+            let tail = self.encode_literal_uncached(&text[cut..]);
+            pref.extend_from_slice(&tail);
+            pref
+        } else {
+            self.encode_literal_uncached(text)
+        };
         if text.len() >= 128 {
             if let Ok(mut guard) = self.msg_cache.lock() {
                 guard.insert(false, text, &ids);
@@ -1230,5 +1337,14 @@ mod tests {
         let b_lit = tok.encode_literal(&long_msg); // hits MsgTokenCache with with_dsml=false
         assert_eq!(a_lit, b_lit);
         assert!(!a_lit.contains(&128825) && a_lit.contains(&300));
+
+        // KTV v9.32 (LEAN_PAST): Verify byte-level incremental prefix reuse on >=16 KiB appended text is 100% bit-exact!
+        let base_long = "abab line entry\n".repeat(1200); // 19.2 KiB
+        let appended_long = format!("{base_long}abab tail new\n");
+        let base_ids = tok.encode_literal(&base_long);
+        assert!(base_ids.len() > 1000);
+        let inc_ids = tok.encode_literal(&appended_long);
+        let ref_ids = tok.encode_literal_uncached(&appended_long);
+        assert_eq!(inc_ids, ref_ids, "incremental prefix reuse must be 100% bit-identical to full BPE");
     }
 }

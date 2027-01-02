@@ -356,10 +356,10 @@ pub fn retention_score(last_used: u64, now_clock: u64, hit_count: u32, prefix_le
     retention_score_gdsf(last_used, now_clock, hit_count, prefix_len, quality, false)
 }
 
-/// KTV v9.31 Offload-Aware GDSF Retention Score:
+/// KTV v9.31 + v9.32 Offload-Aware GDSF Retention Score:
 /// - Cross-request reused prefixes (`hit_count >= 2`) earn a 4x scan-resistance boost over one-shot prefixes (`1x`).
-/// - Entries already safely mirrored to L2/L3 (`is_offloaded = true`) discount their VRAM miss cost by 0.35x so
-///   VRAM pressure yields already-backed cold sessions ahead of un-offloaded live work.
+/// - Entries with an exact fast-tier mirror (`is_offloaded = true`) discount miss cost by 0.50x (tie-breaking
+///   cold backed entries ahead of un-offloaded live work without evicting hot 700K+ sessions ahead of short prompts).
 pub fn retention_score_gdsf(
     last_used: u64,
     now_clock: u64,
@@ -372,8 +372,10 @@ pub fn retention_score_gdsf(
     let recency = 1.0 / (1.0 + 0.15 * age);
     let reuse_mult = if hit_count >= 2 { 4.0 } else { 1.0 };
     let freq_boost = reuse_mult * (1.0 + 0.25 * (hit_count.min(32) as f64));
-    let len_weight = ((prefix_len.max(64) as f64).log2()).max(6.0);
-    let offload_discount = if is_offloaded { 0.35 } else { 1.0 };
+    let log_w = ((prefix_len.max(64) as f64).log2()).max(6.0);
+    let long_ctx_bonus = 1.0 + ((prefix_len as f64) / 65_536.0).sqrt().min(4.0);
+    let len_weight = log_w * long_ctx_bonus;
+    let offload_discount = if is_offloaded { 0.50 } else { 1.0 };
     recency * freq_boost * len_weight * (quality as f64) * offload_discount
 }
 
@@ -706,7 +708,10 @@ mod tests {
         let reused = retention_score_gdsf(100, 100, 2, 65_536, 1.0, false);
         let offloaded = retention_score_gdsf(100, 100, 1, 65_536, 1.0, true);
         assert!(reused > base_single * 3.5, "cross-request reuse (hit>=2) must receive ~4x GDSF boost: single={base_single} reused={reused}");
-        assert!(offloaded < base_single * 0.40, "offloaded L2/L3 entry must receive 0.35x miss-cost discount: single={base_single} offloaded={offloaded}");
+        assert!(offloaded < base_single * 0.55, "offloaded mirror entry must receive 0.50x miss-cost discount: single={base_single} offloaded={offloaded}");
+        let big_offloaded = retention_score_gdsf(100, 100, 1, 718_000, 1.0, true);
+        let short_fresh = retention_score_gdsf(95, 100, 1, 256, 1.0, false);
+        assert!(big_offloaded > short_fresh, "hot 718K session must never evict ahead of a short prompt: big={big_offloaded} short={short_fresh}");
         assert!((retention_score(100, 100, 1, 65_536, 1.0) - base_single).abs() < 1e-9);
     }
 }

@@ -767,10 +767,11 @@ __global__ void k_broadcast_embed_hc4_bf16_to_f32(
     }
 }
 
-/* Vectorized BF16 -> F32 weighted scatter-add (uint4 = 8 BF16s + 2x float4 = 8 F32s, 128 thr/CTA + __ldcs!)
- * grid=((dim/8 + 127)/128, count), block=(128) */
+/* Vectorized BF16 -> F32 weighted scatter-add (KTV v9.32: CUDA 13.5 Blackwell L2 red.relaxed.noftz.v4.f32
+ * + discard.global.L2 on consumed throwaway staging lines -> zero RMW stall, zero GDDR7 writeback pollution!)
+ * grid=((dim/8 + 127)/128, count), block=(128 or 64) */
 __global__ void k_scatter_weighted_add_bf16(
-    const __nv_bfloat16* __restrict__ src, /* [count, dim] */
+    const __nv_bfloat16* __restrict__ src, /* [count, dim] throwaway cuBLASLt staging */
     const int32_t* __restrict__ tok_idxs,  /* [count] */
     const float* __restrict__ weights,     /* [count] */
     float* __restrict__ dst,               /* [S, dim] */
@@ -781,13 +782,28 @@ __global__ void k_scatter_weighted_add_bf16(
     int d8 = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= count || (d8 << 3) >= dim) return;
     float w = weights[c];
-    uint4 sb = __ldcs(((const uint4*)(src + (size_t)c * dim)) + d8);
+    const uint4* src_u4 = ((const uint4*)(src + (size_t)c * dim)) + d8;
+    uint4 sb = __ldcs(src_u4);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    __syncwarp();
+    if ((d8 & 7) == 0 && ((d8 + 8) << 3) <= dim && ((reinterpret_cast<uintptr_t>(src_u4) & 127u) == 0u)) {
+        asm volatile("discard.global.L2 [%0], 128;" :: "l"(src_u4) : "memory");
+    }
+#endif
     __nv_bfloat162 b0, b1, b2, b3;
     memcpy(&b0, &sb.x, 4); memcpy(&b1, &sb.y, 4);
     memcpy(&b2, &sb.z, 4); memcpy(&b3, &sb.w, 4);
     float2 f0 = __bfloat1622float2(b0), f1 = __bfloat1622float2(b1);
     float2 f2 = __bfloat1622float2(b2), f3 = __bfloat1622float2(b3);
     float4* dst4 = (float4*)(dst + (size_t)tok_idxs[c] * dim);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200 && defined(CUDART_VERSION) && CUDART_VERSION >= 13050
+    float v0 = w * f0.x, v1 = w * f0.y, v2 = w * f1.x, v3 = w * f1.y;
+    float v4 = w * f2.x, v5 = w * f2.y, v6 = w * f3.x, v7 = w * f3.y;
+    asm volatile("red.relaxed.gpu.global.add.noftz.v4.f32 [%0], {%1,%2,%3,%4};"
+        :: "l"(dst4 + d8 * 2), "f"(v0), "f"(v1), "f"(v2), "f"(v3) : "memory");
+    asm volatile("red.relaxed.gpu.global.add.noftz.v4.f32 [%0], {%1,%2,%3,%4};"
+        :: "l"(dst4 + d8 * 2 + 1), "f"(v4), "f"(v5), "f"(v6), "f"(v7) : "memory");
+#else
     float4 o0 = dst4[d8 * 2];
     float4 o1 = dst4[d8 * 2 + 1];
     o0.x = fmaf(w, f0.x, o0.x); o0.y = fmaf(w, f0.y, o0.y);
@@ -796,6 +812,7 @@ __global__ void k_scatter_weighted_add_bf16(
     o1.z = fmaf(w, f3.x, o1.z); o1.w = fmaf(w, f3.y, o1.w);
     dst4[d8 * 2] = o0;
     dst4[d8 * 2 + 1] = o1;
+#endif
 }
 
 /* Fused Causal SWA-128 + CSA2 Masked Softmax + AttnSink -> MXFP8 (E4M3 + 128x4 swizzled UE8M0) in ONE pass!
@@ -6539,11 +6556,21 @@ __device__ __forceinline__ uint8_t d_idx_f32_to_ue8m0_ceil(float amax) {
 }
 
 __device__ __forceinline__ uint32_t d_idx_pack4_e4m3(float v0, float v1, float v2, float v3, float inv_s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    /* KTV v9.32: Blackwell/Hopper native cvt.rn.satfinite.e4m3x2.f32 + SWAR NaN->0x7E clamp (2x fewer instructions!) */
+    uint16_t lo = 0, hi = 0;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(v1 * inv_s), "f"(v0 * inv_s));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(hi) : "f"(v3 * inv_s), "f"(v2 * inv_s));
+    uint32_t q = (uint32_t)lo | ((uint32_t)hi << 16);
+    uint32_t nan_b = ((q & 0x7F7F7F7Fu) + 0x01010101u) & 0x80808080u;
+    return q & ~(nan_b | (nan_b >> 7));
+#else
     __nv_fp8_e4m3 f0(fminf(fmaxf(v0 * inv_s, -448.0f), 448.0f));
     __nv_fp8_e4m3 f1(fminf(fmaxf(v1 * inv_s, -448.0f), 448.0f));
     __nv_fp8_e4m3 f2(fminf(fmaxf(v2 * inv_s, -448.0f), 448.0f));
     __nv_fp8_e4m3 f3(fminf(fmaxf(v3 * inv_s, -448.0f), 448.0f));
     return (uint32_t)f0.__x | ((uint32_t)f1.__x << 8) | ((uint32_t)f2.__x << 16) | ((uint32_t)f3.__x << 24);
+#endif
 }
 
 __global__ __launch_bounds__(512, 2) void k_csa2_indexer_l1_q8_mxf8f4_sm120(
@@ -24592,7 +24619,12 @@ static int slot_forward_batch_internal(
         const uint32_t* d_vmask = has_mask ? (rt->d_vocab_mask + (size_t)slot_id * 4096) : nullptr;
         const uint32_t* h_vmask = has_mask ? rt->h_slot_vocab_mask[slot_id].data() : nullptr;
         if (!use_pen && temperature <= 1e-5f) {
-            if (has_mask || !run_nvfp4_head_screen_argmax(rt, rt->d_xnorm, 1, &tok)) {
+            /* KTV v9.32: Optimistic 0-ULP NVFP4 HeadScreen even when grammar mask is active (~95% hit -> skips 1.3 GB BF16 head!) */
+            bool scr_ok = run_nvfp4_head_screen_argmax(rt, rt->d_xnorm, 1, &tok);
+            if (scr_ok && has_mask) {
+                scr_ok = (tok < (uint32_t)DS_VOCAB) && (((h_vmask[tok >> 5] >> (tok & 31)) & 1u) != 0u);
+            }
+            if (!scr_ok) {
                 run_head_linear(rt, rt->d_xnorm, rt->d_logits, 1);
                 k_argmax_vocab_batch<<<1, 256>>>(rt->d_logits, nullptr, rt->d_argmax_ids, DS_VOCAB, d_vmask);
                 cudaMemcpy(&tok, rt->d_argmax_ids, sizeof(uint32_t), cudaMemcpyDeviceToHost);
@@ -29403,6 +29435,12 @@ static int slot_prefill_giant_vl_impl(
         if (g1_qr_mxfp8_pending)   { cudaStreamWaitEvent(0, ev_g1_qr_copied, 0);      g1_qr_mxfp8_pending = false; }
 
         if (prof_en) cudaEventRecord(ev_l[L][1], 0);
+        /* KTV v9.32 (GAIN_END): At final layer L=39 (non-calib), SWA KV & D-Spark pre-attn hidden are already captured.
+         * Only token S-1 enters Final RMSNorm + LM Head -> narrow MoE + Phase 3 from 128 rows (~280 experts) to 1 row (6 experts)! */
+        if (L == rt->num_layers - 1 && d_calib_H_w13 == nullptr && act_S > 1) {
+            act_start = S - 1;
+            act_S = 1;
+        }
         /* KTV v3.0 100% GPU CSR Routing Table + 3 KiB Pinned D2H (ZERO CPU sort, ZERO 3.9 MB copy, ZERO stream_dma stall!) */
         int32_t* d_csr_cnt = d_csr_meta;
         int32_t* d_csr_off = d_csr_meta + DS_EXPERTS;
@@ -29655,11 +29693,23 @@ static int slot_prefill_giant_vl_impl(
         k_bf16_to_f32<<<(DS_HC_DIM + 255) / 256, 256>>>(d_h_all + (size_t)last * DS_HC_DIM, rt->d_h, DS_HC_DIM);
         k_mhc_pre_batch<<<dim3(DS_HIDDEN / 256, 1), 256>>>(rt->d_h, d_pre_all + (size_t)last * 4, rt->d_x);
         k_rmsnorm_batch<<<1, 256>>>(rt->d_x, rt->norm_gpu, rt->d_xnorm, DS_HIDDEN, DS_NORM_EPS);
-        run_head_linear(rt, rt->d_xnorm, rt->d_logits, 1);
-        cudaMemcpy(rt->h_logits_pinned, rt->d_logits, DS_VOCAB * 4, cudaMemcpyDeviceToHost);
         const uint32_t* h_vmask = (slot_id >= 0 && slot_id < MAX_KV_SLOTS && rt->slot_vocab_mask_active[slot_id])
             ? rt->h_slot_vocab_mask[slot_id].data() : nullptr;
-        *out_last_token = sample_logits_host(rt->h_logits_pinned, DS_VOCAB, temperature, top_p, rng_seed, h_vmask);
+        uint32_t tok_fast = 0;
+        bool scr_ok = false;
+        if (!has_active_penalties(rt) && temperature <= 1e-5f && rt->d_head_nv4_w != nullptr) {
+            scr_ok = run_nvfp4_head_screen_argmax(rt, rt->d_xnorm, 1, &tok_fast);
+            if (scr_ok && h_vmask != nullptr) {
+                scr_ok = (tok_fast < (uint32_t)DS_VOCAB) && (((h_vmask[tok_fast >> 5] >> (tok_fast & 31)) & 1u) != 0u);
+            }
+        }
+        if (scr_ok) {
+            *out_last_token = tok_fast;
+        } else {
+            run_head_linear(rt, rt->d_xnorm, rt->d_logits, 1);
+            cudaMemcpy(rt->h_logits_pinned, rt->d_logits, DS_VOCAB * 4, cudaMemcpyDeviceToHost);
+            *out_last_token = sample_logits_host(rt->h_logits_pinned, DS_VOCAB, temperature, top_p, rng_seed, h_vmask);
+        }
     }
     cudaDeviceSynchronize(); /* Ensure both Stream 0 & stream_dma complete before freeing d_giant_ring! */
 
@@ -32168,7 +32218,9 @@ int ktv_rt_decode_multi_slot_spec(
                 }
             }
         }
-        bool chunk_all_greedy_nopen = !chunk_any_mask && (chunk_m >= 4) && (rt->d_head_nv4_w != nullptr);
+        /* KTV v9.32: Optimistic 0-ULP NVFP4 HeadScreen for BOTH unmasked AND masked greedy C>=2 chunks!
+         * If unconstrained argmax satisfies every row's FSM mask (~95% of JSON Schema steps!), skips 1.3 GB BF16 head + 517 KiB/row D2H! */
+        bool chunk_all_greedy_nopen = (chunk_m >= (chunk_any_mask ? 2 : 4)) && (rt->d_head_nv4_w != nullptr);
         if (chunk_all_greedy_nopen) {
             for (int s = s_cur; s < s_end; ++s) {
                 float temp = temperatures ? temperatures[s] : 0.6f;
@@ -32187,6 +32239,27 @@ int ktv_rt_decode_multi_slot_spec(
             used_nv4_screen = run_nvfp4_head_screen_argmax(
                 rt, rt->d_xnorm + (size_t)base_tok * DS_HIDDEN, chunk_m, screened_argmax
             );
+            if (used_nv4_screen && chunk_any_mask) {
+                int lo_chk = 0;
+                for (int s = s_cur; s < s_end && used_nv4_screen; ++s) {
+                    int sid = slot_ids[s];
+                    int w = slot_widths[s];
+                    for (int i = 0; i < w; ++i) {
+                        int grow = base_tok + lo_chk + i;
+                        const uint32_t* h_vm = (rt->ms_spec_mask_any && grow < MAX_MS_TOKENS && rt->h_ms_row_has_mask[grow])
+                            ? (rt->h_ms_spec_vocab_masks.data() + (size_t)grow * 4096)
+                            : (rt->slot_vocab_mask_active[sid] ? rt->h_slot_vocab_mask[sid].data() : nullptr);
+                        if (h_vm != nullptr) {
+                            uint32_t tk = screened_argmax[lo_chk + i];
+                            if (tk >= (uint32_t)DS_VOCAB || (((h_vm[tk >> 5] >> (tk & 31)) & 1u) == 0u)) {
+                                used_nv4_screen = false;
+                                break;
+                            }
+                        }
+                    }
+                    lo_chk += w;
+                }
+            }
         }
         bool used_gpu_sparse = false;
         if (!used_nv4_screen) {

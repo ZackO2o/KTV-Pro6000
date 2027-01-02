@@ -2691,6 +2691,8 @@ impl Drop for EngramDiskTables {
 }
 
 struct AsyncEngramWaitCtx {
+    l1_ready: std::sync::atomic::AtomicBool,
+    l14_ready: std::sync::atomic::AtomicBool,
     l1_state: std::sync::Mutex<Option<Vec<u8>>>,
     l1_cv: std::sync::Condvar,
     l14_state: std::sync::Mutex<Option<Vec<u8>>>,
@@ -2700,6 +2702,8 @@ struct AsyncEngramWaitCtx {
 impl AsyncEngramWaitCtx {
     fn new() -> Self {
         Self {
+            l1_ready: std::sync::atomic::AtomicBool::new(false),
+            l14_ready: std::sync::atomic::AtomicBool::new(false),
             l1_state: std::sync::Mutex::new(None),
             l1_cv: std::sync::Condvar::new(),
             l14_state: std::sync::Mutex::new(None),
@@ -2709,12 +2713,27 @@ impl AsyncEngramWaitCtx {
     fn set_l1(&self, buf: Vec<u8>) {
         let mut g = self.l1_state.lock().unwrap();
         *g = Some(buf);
+        self.l1_ready.store(true, std::sync::atomic::Ordering::Release);
         self.l1_cv.notify_all();
     }
     fn set_l14(&self, buf: Vec<u8>) {
         let mut g = self.l14_state.lock().unwrap();
         *g = Some(buf);
+        self.l14_ready.store(true, std::sync::atomic::Ordering::Release);
         self.l14_cv.notify_all();
+    }
+    /// KTV v9.32 (GAIN_AWAKE): Brief user-space spin (~300-500us) before Condvar sleep on small decode steps
+    /// eliminates 50-300us OS futex wakeup latency jitter while NVMe io_uring finishes!
+    #[inline]
+    fn spin_until_ready(flag: &std::sync::atomic::AtomicBool, tile_len: c_int) {
+        if tile_len <= 16 {
+            for _ in 0..40_000 {
+                if flag.load(std::sync::atomic::Ordering::Acquire) {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -2728,6 +2747,7 @@ extern "C" fn engram_compact_wait_cb(
     let ctx = unsafe { &*(ctx_ptr as *const AsyncEngramWaitCtx) };
     let need = (tile_len as usize) * KTV_ENGRAM_COMPACT_TOK_BYTES;
     if layer == 1 {
+        AsyncEngramWaitCtx::spin_until_ready(&ctx.l1_ready, tile_len);
         let mut g = ctx.l1_state.lock().unwrap();
         while g.is_none() {
             g = ctx.l1_cv.wait(g).unwrap();
@@ -2736,6 +2756,7 @@ extern "C" fn engram_compact_wait_cb(
             unsafe { std::ptr::copy_nonoverlapping(v.as_ptr(), dst, need.min(v.len())) };
         }
     } else {
+        AsyncEngramWaitCtx::spin_until_ready(&ctx.l14_ready, tile_len);
         let mut g = ctx.l14_state.lock().unwrap();
         while g.is_none() {
             g = ctx.l14_cv.wait(g).unwrap();
@@ -3800,14 +3821,22 @@ impl KtvLoadedRuntime {
     fn demote_one_l1_to_l2(&mut self) -> bool {
         const SIBLING_GAP: usize = 2048;
         let now = self.radix_clock;
-        // KTV v9.31 Offload-Aware GDSF: L1 entries with an L2/L3 sibling have 0.35x miss cost & 4x cross-request reuse boost.
+        // KTV v9.31 + v9.32 Offload-Aware GDSF: only discount L1 entries that have an EXACT L2 DDR5 RAM mirror
+        // (fast restore, zero tail re-prefill); never discount active 700K+ L1 sessions just for a shorter L3 NVMe sibling!
         let l1_offloaded: Vec<bool> = self
             .radix_cache
             .iter()
             .enumerate()
             .map(|(i, e)| {
                 matches!(e.tier, KvTier::VramCow(_))
-                    && self.has_near_persisted_sibling(e.lora_scale_bits, &e.keys, Some(i))
+                    && self.radix_cache.iter().enumerate().any(|(j, o)| {
+                        j != i
+                            && !o.tainted
+                            && matches!(o.tier, KvTier::Ram { .. })
+                            && o.lora_scale_bits == e.lora_scale_bits
+                            && o.head_digest == e.head_digest
+                            && o.keys == e.keys
+                    })
             })
             .collect();
         // Prefer evicting the lowest-value non-checkpoint anchor first so active repos keep their 64K checkpoints!

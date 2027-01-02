@@ -14,7 +14,7 @@ use ktv_model_ds41::runtime::{
     DS41_IMAGE_TOKEN_ID, EncodedImageSpan, GenerationReport, KTV_CORRUPT_TOKEN, KtvLoadedRuntime, SamplingParams,
 };
 #[cfg(target_os = "linux")]
-use ktv_spec::{KtvStructuralPredictor, StructVocabMap, SuffixAutomaton};
+use ktv_spec::{KtvNumericFramePredictor, KtvStructuralPredictor, NumericDigitVocab, StructVocabMap, SuffixAutomaton};
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -739,6 +739,7 @@ struct ActiveSlot {
     generated_count: usize,
     sam: SuffixAutomaton,
     struct_pred: KtvStructuralPredictor,
+    frame_pred: KtvNumericFramePredictor,
     utf8_dec: Utf8StreamDecoder,
     emitted_text: String,
     answer_text_start: usize,
@@ -924,6 +925,7 @@ impl ActiveSlot {
         prefix_cached_tokens: usize,
         prefill_ms: f64,
         struct_vocab: Arc<StructVocabMap>,
+        numeric_vocab: Arc<NumericDigitVocab>,
     ) -> Self {
         let mut history = Vec::with_capacity(job.prompt_ids.len() + job.max_tokens + 16);
         history.extend_from_slice(&job.prompt_ids);
@@ -936,9 +938,17 @@ impl ActiveSlot {
             sam_seed_len + job.max_tokens + 64,
             Some(struct_vocab),
         );
+        let frame_start = job.prompt_ids.len().saturating_sub(16_384);
+        let mut frame_pred = KtvNumericFramePredictor::new(
+            Some(numeric_vocab),
+            (job.prompt_ids.len() - frame_start) + job.max_tokens + 64,
+        );
         for &tid in &job.prompt_ids[sam_start..] {
             sam.push(tid);
             struct_pred.push(tid);
+        }
+        for &tid in &job.prompt_ids[frame_start..] {
+            frame_pred.push(tid);
         }
         let mut think_limit = compute_effective_think_limit(
             job.params.thinking,
@@ -960,6 +970,7 @@ impl ActiveSlot {
             generated_count: 0,
             sam,
             struct_pred,
+            frame_pred,
             utf8_dec: Utf8StreamDecoder::new(),
             emitted_text: String::new(),
             answer_text_start: 0,
@@ -1686,6 +1697,11 @@ fn spawn_continuous_batch_engine(
                 tokenizer.decode_bytes(&[id], &mut b);
                 b
             }));
+            let numeric_vocab = Arc::new(NumericDigitVocab::from_token_pieces(tokenizer.id_to_token.len(), |id| {
+                let mut b = Vec::with_capacity(8);
+                tokenizer.decode_bytes(&[id], &mut b);
+                b
+            }));
             let max_slots = rt.max_concurrent_slots();
             let total_kv_toks = rt.kv_pool_free_tokens();
             telemetry.runtime_loaded.store(true, Ordering::Release);
@@ -1706,6 +1722,9 @@ fn spawn_continuous_batch_engine(
             let mut incident_seq: u64 = 1;
             let mut vram_pools_trimmed = true;
             let mut vram_poll_tick: u64 = 0;
+            // KTV v9.32 (GAIN_GREET): Adaptive Idle Burst Micro-Coalescing (0 ms wait when solo; 2 ms pack when bursts arrive!)
+            let mut last_idle_had_burst = false;
+            let mut woke_from_idle = false;
 
             loop {
                 heartbeat.store(unix_ts(), Ordering::Release);
@@ -1772,6 +1791,7 @@ fn spawn_continuous_batch_engine(
                 let _ = update_mem_pressure_guard();
                 if active.is_empty() && prefilling.is_empty() && waiting.is_empty() && admin_queue.is_empty() {
                     busy_flag.store(false, Ordering::Release);
+                    woke_from_idle = true;
                     if rt.vision_loaded {
                         rt.unload_vision_if_idle(30);
                     }
@@ -1805,6 +1825,32 @@ fn spawn_continuous_batch_engine(
                         EngineCommand::SubmitChat(j) => waiting.push_back(j),
                         other => admin_queue.push_back(other),
                     }
+                }
+                if woke_from_idle {
+                    woke_from_idle = false;
+                    if active.is_empty()
+                        && prefilling.is_empty()
+                        && waiting.len() == 1
+                        && last_idle_had_burst
+                        && waiting[0].raw_images.is_empty()
+                        && waiting[0].prompt_ids.len() <= 16_384
+                    {
+                        if let Ok(cmd) = rx.recv_timeout(Duration::from_millis(2)) {
+                            match cmd {
+                                EngineCommand::SubmitChat(j) => waiting.push_back(j),
+                                other => admin_queue.push_back(other),
+                            }
+                            while let Ok(cmd) = rx.try_recv() {
+                                match cmd {
+                                    EngineCommand::SubmitChat(j) => waiting.push_back(j),
+                                    other => admin_queue.push_back(other),
+                                }
+                            }
+                        }
+                    }
+                    last_idle_had_burst = waiting.len() >= 2;
+                } else if !waiting.is_empty() && active.len() + prefilling.len() <= 2 {
+                    last_idle_had_burst = true;
                 }
 
                 // 2. Run queued admin/benchmark commands when no chat slots are active or prefilling
@@ -1975,7 +2021,7 @@ fn spawn_continuous_batch_engine(
                                 for (idx, job) in jobs.into_iter().enumerate() {
                                     let sid = sids[idx];
                                     let mut ft = first_toks[idx];
-                                    let mut slot = ActiveSlot::from_prefilled(sid, job, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab));
+                                    let mut slot = ActiveSlot::from_prefilled(sid, job, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                     let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                         || (slot.history.len() + 1 >= rt.max_seq_len);
                                     if done {
@@ -1995,7 +2041,7 @@ fn spawn_continuous_batch_engine(
                                         let sid = sids[idx];
                                         match rt.prefill_slot_vl_ex(sid, &job.prompt_ids, &[], None, job.lora_scale, &job.params, job.seed) {
                                             Ok((mut ft, cached_len, p_ms, _)) => {
-                                                let mut slot = ActiveSlot::from_prefilled(sid, job, cached_len, p_ms, Arc::clone(&struct_vocab));
+                                                let mut slot = ActiveSlot::from_prefilled(sid, job, cached_len, p_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                                 if done {
@@ -2175,7 +2221,7 @@ fn spawn_continuous_batch_engine(
                         }
                         match rt.prefill_slot_vl_ex(slot_id, &job.prompt_ids, &image_spans, pin_hint, job.lora_scale, &job.params, job.seed) {
                             Ok((mut first_tok, prefix_cached, prefill_ms, _st)) => {
-                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, prefix_cached, prefill_ms, Arc::clone(&struct_vocab));
+                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, prefix_cached, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                 if done {
@@ -2283,7 +2329,7 @@ fn spawn_continuous_batch_engine(
                                 } else { k += 1; }
                             }
                             let prefill_ms = ps.t_prefill.elapsed().as_secs_f64() * 1e3;
-                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab));
+                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                             let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                 || (slot.history.len() + 1 >= rt.max_seq_len);
                             if done {
@@ -2390,12 +2436,35 @@ fn spawn_continuous_batch_engine(
                     sm_ctx.extend_from_slice(&s.history[sm_start..]);
                     sm_ctx.push(s.next_tok);
                     let sm_min_ord = if s.job.params.temperature > 1e-5 { 1 } else { 0 };
-                    let sm_hit = if allow_spec && sm_cap >= 2 && max_new >= 2 {
+                    // KTV v9.32: Priority 0.00ms drafts: FSM-forced deterministic tokens -> SpecMem -> Numeric Frame Counter!
+                    let certain_cand = if grammar_active && allow_spec && sm_cap >= 2 && max_new >= 2 {
+                        s.grammar.as_ref().map(|fsm| vocab_grammar.propose_certain_tokens(fsm, &tokenizer, sm_cap.min(12)))
+                            .filter(|v| v.len() >= 2)
+                    } else {
+                        None
+                    };
+                    let sm_hit = if certain_cand.is_none() && allow_spec && sm_cap >= 2 && max_new >= 2 {
                         spec_mem.lookup_min_ord(&sm_ctx, sm_cap, sm_min_ord)
                     } else {
                         None
                     };
-                    let sm_ref = sm_hit.as_ref().map(|(v, _, _)| v.as_slice());
+                    s.frame_pred.push(s.next_tok);
+                    let frame_cand = if certain_cand.is_none()
+                        && sm_hit.is_none()
+                        && allow_spec
+                        && sm_cap >= 2
+                        && max_new >= 2
+                        && s.job.params.temperature <= 1e-5
+                    {
+                        let fc = s.frame_pred.propose_frame(sm_cap.min(12));
+                        if fc.len() >= 2 { Some(fc) } else { None }
+                    } else {
+                        None
+                    };
+                    let sm_ref = certain_cand
+                        .as_deref()
+                        .or_else(|| sm_hit.as_ref().map(|(v, _, _)| v.as_slice()))
+                        .or_else(|| frame_cand.as_deref());
                     let tot_hm = s.total_hits + s.total_misses;
                     let slot_hit_pct = if tot_hm >= 480 {
                         100.0 * s.total_hits as f64 / tot_hm as f64
@@ -2465,6 +2534,7 @@ fn spawn_continuous_batch_engine(
                                 s.history.push(dt);
                                 s.sam.push(dt);
                                 s.struct_pred.push(dt);
+                                s.frame_pred.push(dt);
                                 if finished { break; }
                             }
                             if !s.numerical_fault && !s.loop_break && !s.answer_runaway.spiral_damping {
@@ -2597,18 +2667,46 @@ fn spawn_continuous_batch_engine(
                         };
                         s.sam.push(s.next_tok);
                         s.struct_pred.push(s.next_tok);
+                        s.frame_pred.push(s.next_tok);
 
                         slot_ids.push(s.slot_id);
                         start_pos_vec.push(cur_pos as i32);
                         lora_scales.push(s.job.lora_scale);
                         seeds.push(s.job.seed);
 
-                        let sm_opt = if suffix_cap >= 2 {
+                        // KTV v9.32 (GAIN_CERTAIN): 0.00ms FSM-forced deterministic draft chain in C>=2 grammar slots!
+                        let certain_c = if grammar_active && suffix_cap >= 2 {
+                            s.grammar.as_ref()
+                                .map(|fsm| vocab_grammar.propose_certain_tokens(fsm, &tokenizer, suffix_cap))
+                                .filter(|v| v.len() >= 2)
+                        } else {
+                            None
+                        };
+                        let sm_opt = if certain_c.is_none() && suffix_cap >= 2 {
                             let min_ord = if s.job.params.temperature > 1e-5 { 1 } else { 0 };
                             spec_mem.lookup_min_ord(&sam_q, suffix_cap, min_ord)
                         } else { None };
                         let sm_len = sm_opt.as_ref().map(|(v, _, _)| v.len()).unwrap_or(0);
-                        if sm_len >= 2 && sm_len >= sam_cand.len() {
+                        let frame_c = if certain_c.is_none()
+                            && sm_len < 2
+                            && sam_cand.len() < 2
+                            && suffix_cap >= 2
+                            && s.job.params.temperature <= 1e-5
+                        {
+                            let fc = s.frame_pred.propose_frame(suffix_cap);
+                            if fc.len() >= 2 { Some(fc) } else { None }
+                        } else {
+                            None
+                        };
+                        if let Some(cc) = certain_c {
+                            slot_used_sam[i] = true;
+                            slot_proposed[i] = cc.len();
+                            total_m_budget = total_m_budget.saturating_sub(cc.len());
+                            let mut seq = Vec::with_capacity(1 + cc.len());
+                            seq.push(s.next_tok);
+                            seq.extend_from_slice(&cc);
+                            slot_token_seqs[i] = seq;
+                        } else if sm_len >= 2 && sm_len >= sam_cand.len() {
                             let (sm_cand, oi, tag) = sm_opt.unwrap();
                             slot_used_sam[i] = true;
                             slot_proposed[i] = sm_cand.len();
@@ -2625,6 +2723,14 @@ fn spawn_continuous_batch_engine(
                             let mut seq = Vec::with_capacity(1 + sam_cand.len());
                             seq.push(s.next_tok);
                             seq.extend_from_slice(&sam_cand);
+                            slot_token_seqs[i] = seq;
+                        } else if let Some(fc) = frame_c {
+                            slot_used_sam[i] = true;
+                            slot_proposed[i] = fc.len();
+                            total_m_budget = total_m_budget.saturating_sub(fc.len());
+                            let mut seq = Vec::with_capacity(1 + fc.len());
+                            seq.push(s.next_tok);
+                            seq.extend_from_slice(&fc);
                             slot_token_seqs[i] = seq;
                         } else if max_draft >= 1 && room >= 5 {
                             ds_indices.push(i);
@@ -2781,6 +2887,7 @@ fn spawn_continuous_batch_engine(
                                     s.history.push(dt);
                                     s.sam.push(dt);
                                     s.struct_pred.push(dt);
+                                    s.frame_pred.push(dt);
                                     if done { break; }
                                 }
                                 if !s.numerical_fault && !s.loop_break && !s.answer_runaway.spiral_damping {
@@ -5133,6 +5240,76 @@ fn extract_dsml_tool_calls_full(
         clean = clean_c;
     }
 
+    // 1d. KTV v9.32: Fail-closed recovery for raw `*** Begin Patch ... *** End Patch` outside code fences
+    // ONLY when `apply_patch` is explicitly offered with a single string parameter and zero DSML calls were found.
+    if calls.is_empty() && clean.contains("*** Begin Patch") && clean.contains("*** End Patch") {
+        let patch_tool = offered_meta.iter().find(|t| {
+            let base = t.name.rsplit_once("::").map(|(_, b)| b).unwrap_or(&t.name);
+            base.eq_ignore_ascii_case("apply_patch") && t.props.len() <= 1
+        });
+        if let Some(ptool) = patch_tool {
+            let param_key = ptool.props.first().map(|s| s.as_str()).unwrap_or("input");
+            let mut clean_p = String::with_capacity(clean.len());
+            let mut rp = clean.as_str();
+            let mut in_fence = false;
+            while !rp.is_empty() {
+                if in_fence {
+                    if let Some(fp) = rp.find("```") {
+                        clean_p.push_str(&rp[..fp + 3]);
+                        rp = &rp[fp + 3..];
+                        in_fence = false;
+                    } else {
+                        clean_p.push_str(rp);
+                        break;
+                    }
+                    continue;
+                }
+                let fence_pos = rp.find("```");
+                let patch_pos = rp.find("*** Begin Patch");
+                match (fence_pos, patch_pos) {
+                    (Some(fp), Some(pp)) if fp < pp => {
+                        clean_p.push_str(&rp[..fp + 3]);
+                        rp = &rp[fp + 3..];
+                        in_fence = true;
+                    }
+                    (_, Some(pp)) => {
+                        if let Some(end_rel) = rp[pp..].find("*** End Patch") {
+                            let end_abs = pp + end_rel + "*** End Patch".len();
+                            clean_p.push_str(&rp[..pp]);
+                            let patch_body = &rp[pp..end_abs];
+                            if let Some(resolved) = resolve_offered(&ptool.name) {
+                                eprintln!(
+                                    "[KTV-ToolDiag] kind=recovered_raw_apply_patch tool={} bytes={}",
+                                    resolved, patch_body.len()
+                                );
+                                calls.push((
+                                    resolved,
+                                    format!("{{\"{}\":\"{}\"}}", json_escape(param_key), json_escape(patch_body)),
+                                ));
+                            } else {
+                                clean_p.push_str(patch_body);
+                            }
+                            rp = &rp[end_abs..];
+                        } else {
+                            clean_p.push_str(rp);
+                            break;
+                        }
+                    }
+                    (Some(fp), None) => {
+                        clean_p.push_str(&rp[..fp + 3]);
+                        rp = &rp[fp + 3..];
+                        in_fence = true;
+                    }
+                    (None, None) => {
+                        clean_p.push_str(rp);
+                        break;
+                    }
+                }
+            }
+            clean = clean_p;
+        }
+    }
+
     // 2. Fallback `<tool_call>{"name":"...","arguments":{...}}</tool_call>` (strictly requires `</tool_call>`!)
     if calls.is_empty() && clean.contains("<tool_call>") {
         let mut clean2 = String::with_capacity(clean.len());
@@ -7237,7 +7414,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.31","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.32","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -9022,6 +9199,24 @@ mod wave12k_dsml_tests {
         let (_, scalls) = extract_dsml_tool_calls_checked(sh_tag, &offered);
         assert_eq!(scalls.len(), 1);
         assert_eq!(scalls[0], ("pwsh".to_string(), r#"{"command":"ls -la"}"#.to_string()));
+
+        // KTV v9.32: Raw `*** Begin Patch ... *** End Patch` outside code fences when `apply_patch` is offered
+        let meta = vec![OfferedToolMeta {
+            name: "apply_patch".to_string(),
+            props: vec!["input".to_string()],
+            required: vec!["input".to_string()],
+        }];
+        let raw_patch = "*** Begin Patch\n*** Update File: foo.wxss\n@@\n-height: 300rpx;\n+height: 360rpx;\n*** End Patch";
+        let (rclean, rcalls) = extract_dsml_tool_calls_full(raw_patch, &offered, &meta, true);
+        assert!(rclean.is_empty(), "raw patch must not leak: {rclean:?}");
+        assert_eq!(rcalls.len(), 1);
+        assert_eq!(rcalls[0].0, "apply_patch");
+        assert!(rcalls[0].1.contains("height: 360rpx;"));
+        // Inside markdown code fences must stay untouched!
+        let fenced = format!("Example:\n```\n{raw_patch}\n```");
+        let (fclean, fcalls) = extract_dsml_tool_calls_full(&fenced, &offered, &meta, true);
+        assert!(fcalls.is_empty(), "fenced patch example must not trigger tool call");
+        assert!(fclean.contains("*** Begin Patch"));
     }
 
     #[test]

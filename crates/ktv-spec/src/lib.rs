@@ -746,6 +746,292 @@ impl KtvStructuralPredictor {
     }
 }
 
+/// KTV v9.32 Pure-Digit Vocabulary Map for 0.00ms Numeric Counter Extrapolation (`1..=3` ASCII digits).
+pub struct NumericDigitVocab {
+    /// `0` if non-digit token, else `((digits as u16) << 10) | (val as u16)` (digits in 1..=3, val in 0..=999).
+    code_by_tok: Vec<u16>,
+    /// Reverse lookup `tok_by_digits[digits - 1][val] -> Some(token_id)`.
+    tok_by_digits: [[Option<u32>; 1000]; 3],
+}
+
+impl NumericDigitVocab {
+    pub fn from_token_pieces<F>(vocab_size: usize, mut piece_bytes: F) -> Self
+    where
+        F: FnMut(u32) -> Vec<u8>,
+    {
+        let mut code_by_tok = vec![0u16; vocab_size];
+        let mut tok_by_digits = [[None; 1000]; 3];
+        for id in 0..vocab_size {
+            let b = piece_bytes(id as u32);
+            if b.is_empty() || b.len() > 3 || !b.iter().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let mut val = 0u16;
+            for &c in &b {
+                val = val * 10 + (c - b'0') as u16;
+            }
+            let d = b.len() as u16;
+            code_by_tok[id] = (d << 10) | val;
+            if tok_by_digits[(d - 1) as usize][val as usize].is_none() {
+                tok_by_digits[(d - 1) as usize][val as usize] = Some(id as u32);
+            }
+        }
+        Self { code_by_tok, tok_by_digits }
+    }
+
+    #[inline]
+    fn digit_code(&self, tok: u32) -> u16 {
+        self.code_by_tok.get(tok as usize).copied().unwrap_or(0)
+    }
+
+    fn encode_u64(&self, mut value: u64, min_width: usize) -> Option<Vec<u32>> {
+        let mut digs = [0u8; 20];
+        let mut n = 0usize;
+        while value > 0 || n < min_width || n == 0 {
+            if n >= digs.len() {
+                return None;
+            }
+            digs[n] = (value % 10) as u8;
+            value /= 10;
+            n += 1;
+        }
+        let mut out = Vec::with_capacity((n + 2) / 3);
+        while n > 0 {
+            let take = n.min(3);
+            let mut part = 0usize;
+            for _ in 0..take {
+                n -= 1;
+                part = part * 10 + digs[n] as usize;
+            }
+            let tid = self.tok_by_digits[take - 1][part]?;
+            out.push(tid);
+        }
+        Some(out)
+    }
+}
+
+/// KTV v9.32 Structured Numeric/Table/JSON Frame Predictor (0 extra VRAM, 0-ULP verified by main model):
+/// Collapses numeric runs to a wildcard sentinel in a 4-gram index so boilerplate between numbers repeats
+/// losslessly and arithmetic sequences (`1, 2, 3 -> 4`, `001, 002 -> 003`) extrapolate at 0.00ms!
+pub struct KtvNumericFramePredictor {
+    vocab: Option<Arc<NumericDigitVocab>>,
+    tokens: Vec<u32>,
+    heads: Vec<u32>,
+    prev: Vec<u32>,
+}
+
+impl KtvNumericFramePredictor {
+    const HASH_BITS: usize = 14;
+    const HASH_MASK: usize = (1 << Self::HASH_BITS) - 1;
+    const KEEP_MASK: usize = (1 << 15) - 1;
+    const NONE: u32 = u32::MAX;
+    const NUM_SENTINEL: u32 = u32::MAX;
+    const MAX_NUM_PIECES: usize = 4;
+
+    pub fn new(vocab: Option<Arc<NumericDigitVocab>>, reserve: usize) -> Self {
+        Self {
+            vocab,
+            tokens: Vec::with_capacity(reserve.min(65_536)),
+            heads: vec![Self::NONE; 1 << Self::HASH_BITS],
+            prev: vec![Self::NONE; 1 << 15],
+        }
+    }
+
+    #[inline]
+    fn digit_code(&self, tok: u32) -> u16 {
+        self.vocab.as_ref().map_or(0, |v| v.digit_code(tok))
+    }
+
+    fn num_start(&self, end: usize) -> usize {
+        let mut p = end;
+        let mut steps = 0usize;
+        while p > 0 && steps < Self::MAX_NUM_PIECES && self.digit_code(self.tokens[p - 1]) != 0 {
+            p -= 1;
+            steps += 1;
+        }
+        p
+    }
+
+    fn bucket_at(&self, end: usize) -> Option<usize> {
+        let mut h = 0u32;
+        let mut p = end;
+        for _ in 0..4 {
+            if p == 0 {
+                return None;
+            }
+            let is_num = self.digit_code(self.tokens[p - 1]) != 0;
+            let sym = if is_num { Self::NUM_SENTINEL } else { self.tokens[p - 1] };
+            h = h.wrapping_add(sym).wrapping_mul(2_654_435_761u32);
+            p = if is_num { self.num_start(p) } else { p - 1 };
+        }
+        Some(((h >> (32 - Self::HASH_BITS)) as usize) & Self::HASH_MASK)
+    }
+
+    pub fn push(&mut self, tok: u32) {
+        let at = self.tokens.len();
+        self.tokens.push(tok);
+        if self.vocab.is_none() {
+            return;
+        }
+        if let Some(b) = self.bucket_at(at + 1) {
+            let slot = at & Self::KEEP_MASK;
+            self.prev[slot] = self.heads[b];
+            self.heads[b] = at as u32;
+        }
+    }
+
+    fn match_len_and_exact(&self, mut a: usize, mut b: usize) -> (usize, bool) {
+        let mut matched = 0usize;
+        let mut exact = true;
+        while matched < 32 && a > 0 && b > 0 {
+            let ta = self.tokens[a - 1];
+            let tb = self.tokens[b - 1];
+            let da = self.digit_code(ta) != 0;
+            let db = self.digit_code(tb) != 0;
+            if !da && !db {
+                if ta != tb {
+                    break;
+                }
+                a -= 1;
+                b -= 1;
+                matched += 1;
+            } else if da && db {
+                let sa = self.num_start(a);
+                let sb = self.num_start(b);
+                if a - sa != b - sb || self.tokens[sa..a] != self.tokens[sb..b] {
+                    exact = false;
+                }
+                a = sa;
+                b = sb;
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        (matched, exact)
+    }
+
+    fn parse_number_at(&self, mut pos: usize, end: usize) -> Option<(i64, usize, bool, usize)> {
+        const POW10: [i64; 4] = [1, 10, 100, 1000];
+        let mut val = 0i64;
+        let mut digits = 0usize;
+        let mut pieces = 0usize;
+        let mut leading_zero = false;
+        while pieces < Self::MAX_NUM_PIECES && pos < end {
+            let c = self.digit_code(self.tokens[pos]);
+            if c == 0 {
+                break;
+            }
+            let d = (c >> 10) as usize;
+            let v = (c & 0x3FF) as i64;
+            if pieces == 0 && d > 1 && v < POW10[d - 1] {
+                leading_zero = true;
+            }
+            val = val.checked_mul(POW10[d])?.checked_add(v)?;
+            digits += d;
+            pieces += 1;
+            pos += 1;
+        }
+        if pieces == 0 { None } else { Some((val, digits, leading_zero, pieces)) }
+    }
+
+    fn find_prev_template(&self, end: usize, max_tries: usize) -> Option<(usize, usize, bool)> {
+        let b = self.bucket_at(end)?;
+        let min_keep = self.tokens.len().saturating_sub(Self::KEEP_MASK);
+        let mut cur = self.heads[b];
+        let mut best: Option<(usize, usize, bool)> = None;
+        let mut tries = 0usize;
+        while cur != Self::NONE && tries < max_tries {
+            let idx = cur as usize;
+            if idx < min_keep || idx + 1 >= end {
+                cur = if idx >= min_keep { self.prev[idx & Self::KEEP_MASK] } else { Self::NONE };
+                tries += 1;
+                continue;
+            }
+            let next_pos = idx + 1;
+            let (mlen, exact) = self.match_len_and_exact(end, next_pos);
+            if mlen >= 4 {
+                if best.map_or(true, |(_, bm, _)| mlen > bm) {
+                    best = Some((next_pos, mlen, exact));
+                }
+            }
+            cur = self.prev[idx & Self::KEEP_MASK];
+            tries += 1;
+        }
+        best
+    }
+
+    /// Propose up to `max_ext` template + extrapolated counter tokens from the current tail (`0.00ms`).
+    pub fn propose_frame(&self, max_ext: usize) -> Vec<u32> {
+        let Some(ref vocab) = self.vocab else { return Vec::new(); };
+        let end = self.tokens.len();
+        if max_ext < 2 || end < 8 {
+            return Vec::new();
+        }
+        // Avoid mid-number starts (wait for number boundary)
+        if self.digit_code(self.tokens[end - 1]) != 0 {
+            return Vec::new();
+        }
+        let Some((mut place, _mlen, exact)) = self.find_prev_template(end, 12) else {
+            return Vec::new();
+        };
+        if exact {
+            // Exact non-numeric repetition is already handled by SuffixAutomaton/PLD4
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(max_ext);
+        let mut num_pos_hist: Vec<(i64, usize, bool)> = Vec::with_capacity(3);
+        while out.len() < max_ext && place < end {
+            let tok = self.tokens[place];
+            if self.digit_code(tok) == 0 {
+                out.push(tok);
+                place += 1;
+                continue;
+            }
+            // Numeric slot: collect last 2..3 occurrences of this exact template slot to extrapolate step!
+            let Some((v0, d0, z0, p0)) = self.parse_number_at(place, end) else {
+                break;
+            };
+            num_pos_hist.clear();
+            num_pos_hist.push((v0, d0, z0));
+            let mut probe_end = place;
+            for _ in 0..2 {
+                if let Some((prev_p, _, _)) = self.find_prev_template(probe_end, 4) {
+                    if let Some((vp, dp, zp, _)) = self.parse_number_at(prev_p, probe_end) {
+                        num_pos_hist.push((vp, dp, zp));
+                        probe_end = prev_p;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if num_pos_hist.len() < 2 {
+                break;
+            }
+            let step = num_pos_hist[0].0 - num_pos_hist[1].0;
+            let consistent = if num_pos_hist.len() >= 3 {
+                step == (num_pos_hist[1].0 - num_pos_hist[2].0)
+            } else {
+                step == 1 || step == -1
+            };
+            let next_val = num_pos_hist[0].0 + step;
+            if !consistent || next_val < 0 {
+                break;
+            }
+            let width = if num_pos_hist[0].2 { num_pos_hist[0].1 } else { 0 };
+            let Some(enc) = vocab.encode_u64(next_val as u64, width) else {
+                break;
+            };
+            if out.len() + enc.len() > max_ext {
+                break;
+            }
+            out.extend_from_slice(&enc);
+            place += p0;
+        }
+        if out.len() >= 2 { out } else { Vec::new() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +1125,31 @@ mod tests {
         sam.push(120);
         let (c_gut, m_gut) = sam.propose_continuation_with_len(&[80, 900, 110, 120], 4, 8);
         assert!(m_gut >= 4 && c_gut[0] == 130 && c_gut[1] == 140, "EditCopy failed gutter skip: {c_gut:?}");
+    }
+
+    #[test]
+    fn test_v932_numeric_frame_counter_extrapolation() {
+        // Vocab: 1="{", 2="id", 3=":", 4=",", 5="}", 100..=199 = "00".."99", 200..=209 = "0".."9"
+        let dv = Arc::new(NumericDigitVocab::from_token_pieces(256, |id| match id {
+            200..=209 => vec![b'0' + (id - 200) as u8],
+            100..=199 => {
+                let v = id - 100;
+                vec![b'0' + (v / 10) as u8, b'0' + (v % 10) as u8]
+            }
+            _ => b"sym".to_vec(),
+        }));
+        let mut frame = KtvNumericFramePredictor::new(Some(dv), 128);
+        // Emit: { id : 01 } , { id : 02 } , { id : 03 } , { id :
+        let seq = [
+            1u32, 2, 3, 101, 5, 4,
+            1, 2, 3, 102, 5, 4,
+            1, 2, 3, 103, 5, 4,
+            1, 2, 3,
+        ];
+        for &t in &seq {
+            frame.push(t);
+        }
+        let pred = frame.propose_frame(6);
+        assert!(pred.len() >= 3 && pred[0] == 104 && pred[1] == 5 && pred[2] == 4, "expected [104 ('04'), 5, 4], got {pred:?}");
     }
 }

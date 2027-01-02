@@ -514,11 +514,12 @@ def _extract_paging_sig(val, out: list[str]) -> None:
             _extract_paging_sig(x, out)
 
 
-def _tool_turn_meta(msg: dict) -> tuple[tuple[str, ...], str, str]:
-    """Return (tool_names, paging_sig, normalized_prose_sig) for near-duplicate loop checks."""
+def _tool_turn_meta(msg: dict) -> tuple[tuple[str, ...], str, str, str]:
+    """Return (tool_names, paging_sig, normalized_prose_sig, desc_sig) for near-duplicate loop checks."""
     tcs = msg.get("tool_calls") or []
     names: list[str] = []
     paging: list[str] = []
+    descs: list[str] = []
     for tc in tcs:
         fn = tc.get("function") or {}
         names.append(str(fn.get("name", "")))
@@ -526,6 +527,12 @@ def _tool_turn_meta(msg: dict) -> tuple[tuple[str, ...], str, str]:
         try:
             parsed = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             _extract_paging_sig(parsed, paging)
+            if isinstance(parsed, dict):
+                d = parsed.get("description")
+                if isinstance(d, str):
+                    dn = " ".join(d.split())[:160]
+                    if len(dn) >= 16:
+                        descs.append(dn)
         except Exception:
             pass
     c = msg.get("content")
@@ -533,7 +540,8 @@ def _tool_turn_meta(msg: dict) -> tuple[tuple[str, ...], str, str]:
     prose_norm = " ".join(prose.split())[:256]
     if len(prose_norm) < 20:
         prose_norm = ""
-    return tuple(names), "|".join(paging), prose_norm
+    desc_sig = "|".join(descs) if len(descs) == len(tcs) and descs else ""
+    return tuple(names), "|".join(paging), prose_norm, desc_sig
 
 
 def _common_affix_similarity(a: str, b: str) -> float:
@@ -610,7 +618,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
       Forces `tool_choice="none"` (KV-cache-preserving via v9.15!) to guarantee clean loop termination.
     - Changing paging keys, short (<24-char) narrations, or varied narrations NEVER false-trigger!
     """
-    turns: list[tuple[str, str, str, tuple[str, ...], str, str]] = []
+    turns: list[tuple[str, str, str, tuple[str, ...], str, str, str]] = []
     pending_tool_outs: list[str] = []
     for m in reversed(messages):
         role = m.get("role")
@@ -623,8 +631,8 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                 break
             sk_cnt = _tool_turn_skeleton(m, fold_counters=True) or sk
             out_sig = hashlib.sha256("\n".join(reversed(pending_tool_outs)).encode("utf-8", errors="replace")).hexdigest()[:16]
-            names, paging, prose = _tool_turn_meta(m)
-            turns.append((sk, sk_cnt, out_sig, names, paging, prose))
+            names, paging, prose, desc_sig = _tool_turn_meta(m)
+            turns.append((sk, sk_cnt, out_sig, names, paging, prose, desc_sig))
             pending_tool_outs = []
             if len(turns) >= 20:
                 break
@@ -666,6 +674,7 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
     names_l = [t[3] for t in turns]
     paging_l = [t[4] for t in turns]
     prose_l = [t[5] for t in turns]
+    desc_l = [t[6] for t in turns]
 
     detected_p = 0
     detected_tag = ""
@@ -683,20 +692,30 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         else:
             break
 
-    # Near-duplicate command streak (same tool & paging) & decoupled verbatim/near-verbatim prose streak (cross-tool!)
+    # Near-duplicate command streak (same tool & paging), silent identical-description streak (cc=0 pwsh loops!),
+    # & decoupled verbatim/near-verbatim prose streak (cross-tool!)
     same_near_n = 1
     same_prose_n = 1
+    same_desc_n = 1
     last_sc = skels_cnt[-1]
     last_out = outs[-1]
     last_names = names_l[-1]
     last_paging = paging_l[-1]
     last_prose = prose_l[-1]
+    last_desc = desc_l[-1]
     near_alive = True
     prose_alive = len(last_prose) >= 24
+    desc_alive = bool(last_desc)
     for i in range(len(turns) - 2, -1, -1):
         same_tool_and_page = names_l[i] == last_names and paging_l[i] == last_paging
         if not same_tool_and_page:
             near_alive = False
+            desc_alive = False
+        if desc_alive:
+            if desc_l[i] == last_desc:
+                same_desc_n += 1
+            else:
+                desc_alive = False
         if prose_alive:
             if paging_l[i] != last_paging and (paging_l[i] or last_paging):
                 prose_alive = False
@@ -724,13 +743,16 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
                         matched = True
                     elif outs[i] == last_out and difflib.SequenceMatcher(None, cur_sc[:4096], last_sc[:4096]).quick_ratio() >= 0.92:
                         matched = True
+                    elif difflib.SequenceMatcher(None, cur_sc[:2048], last_sc[:2048]).quick_ratio() >= 0.94:
+                        # KTV v9.32: Catch 2-site script counter/temp-file mutations even when tool output timestamps vary!
+                        matched = True
             if not matched and last_prose and prose_l[i] == last_prose and outs[i] == last_out:
                 matched = True
             if matched:
                 same_near_n += 1
             else:
                 near_alive = False
-        if not near_alive and not prose_alive:
+        if not near_alive and not prose_alive and not desc_alive:
             break
 
     eff_same_n = same_tail_n
@@ -740,6 +762,10 @@ def apply_cross_turn_loop_guard(messages: list, payload: dict | None = None) -> 
         near_stag = sum(1 for o in outs[-same_near_n:] if o == last_out)
         if near_stag >= 4 or (len(skels[-1]) >= 200 and same_near_n >= 5):
             eff_same_n = same_near_n
+    if same_desc_n >= 5 and same_desc_n > eff_same_n:
+        # KTV v9.32: Catch silent (cc=0) repeated tool calls sharing the exact same >=16-char description
+        # (e.g. 18x `Check .61 and .62 status...`) even when tool stdout timestamps/PIDs drift!
+        eff_same_n = same_desc_n
 
     stag_n = sum(1 for o in outs[-eff_same_n:] if o == last_out) if eff_same_n >= 1 else 0
     if len(turns) >= 4:

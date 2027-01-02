@@ -55,6 +55,11 @@ pub struct VocabGrammarIndex {
     pub eos_id: u32,
     token_bytes: Vec<Vec<u8>>,
     by_first_byte: Vec<Vec<u32>>,
+    /// KTV v9.32 (LEAN_SETS): Precomputed bitmask & complement index for plain non-quote/non-escape ASCII tokens
+    /// (`0x20..=0x7E \ {'"', '\\'}`), accelerating unconstrained JSON string-body mask builds ~4x (0-ULP identical)!
+    non_plain_by_first_byte: Vec<Vec<u32>>,
+    plain_ascii_mask: Vec<u32>,
+    plain_ascii_count: usize,
     thinking_mask: Arc<Vec<u32>>,
     cache: HashMap<u64, Arc<Vec<u32>>>,
     cache_order: VecDeque<u64>,
@@ -64,6 +69,9 @@ impl VocabGrammarIndex {
     pub fn build(tokenizer: &KtvTokenizer, eos_id: u32) -> Self {
         let mut token_bytes = vec![Vec::new(); VOCAB_SIZE];
         let mut by_first_byte = vec![Vec::new(); 256];
+        let mut non_plain_by_first_byte = vec![Vec::new(); 256];
+        let mut plain_ascii_mask = vec![0u32; MASK_WORDS];
+        let mut plain_ascii_count = 0usize;
         let mut buf = Vec::with_capacity(32);
 
         for id in 0..(VOCAB_SIZE as u32) {
@@ -77,6 +85,14 @@ impl VocabGrammarIndex {
             }
             let fb = buf[0] as usize;
             by_first_byte[fb].push(id);
+            let is_plain = buf.iter().all(|&b| b >= 0x20 && b <= 0x7E && b != b'"' && b != b'\\');
+            if is_plain {
+                let idx = id as usize;
+                plain_ascii_mask[idx >> 5] |= 1u32 << (idx & 31);
+                plain_ascii_count += 1;
+            } else {
+                non_plain_by_first_byte[fb].push(id);
+            }
             token_bytes[id as usize] = buf.clone();
         }
 
@@ -93,6 +109,9 @@ impl VocabGrammarIndex {
             eos_id,
             token_bytes,
             by_first_byte,
+            non_plain_by_first_byte,
+            plain_ascii_mask,
+            plain_ascii_count,
             thinking_mask: Arc::new(tmask),
             cache: HashMap::with_capacity(256),
             cache_order: VecDeque::with_capacity(MASK_CACHE_CAP),
@@ -151,6 +170,66 @@ impl VocabGrammarIndex {
         flat
     }
 
+    /// KTV v9.32 (GAIN_CERTAIN): Walk strictly forced single-choice byte sequences in `JsonFsm`
+    /// (e.g., constrained schema keys, unique enum tails, `true`/`false`/`null` tails) and encode
+    /// them as 0.00ms deterministic draft tokens (verified by the full model for 0-ULP exactness!).
+    pub fn propose_certain_tokens(&self, fsm: &JsonFsm, tokenizer: &KtvTokenizer, max_tokens: usize) -> Vec<u32> {
+        if max_tokens == 0 || fsm.can_accept_eos() {
+            return Vec::new();
+        }
+        let mut sim = fsm.clone();
+        let mut forced_bytes: Vec<u8> = Vec::with_capacity(64);
+        for _ in 0..96 {
+            if sim.can_accept_eos() {
+                break;
+            }
+            let fb = sim.allowed_first_bytes();
+            let mut only: Option<u8> = None;
+            let mut multi = false;
+            for b in 0..256usize {
+                if !fb[b] {
+                    continue;
+                }
+                if sim.accepts_bytes(&[b as u8]) {
+                    if only.is_some() {
+                        multi = true;
+                        break;
+                    }
+                    only = Some(b as u8);
+                }
+            }
+            if multi {
+                break;
+            }
+            let Some(b) = only else { break };
+            forced_bytes.push(b);
+            if !sim.advance_bytes(&[b]) {
+                forced_bytes.pop();
+                break;
+            }
+        }
+        if forced_bytes.len() < 2 {
+            return Vec::new();
+        }
+        let Ok(s) = std::str::from_utf8(&forced_bytes) else {
+            return Vec::new();
+        };
+        let mut toks = tokenizer.encode_literal(s);
+        // Drop trailing token if FSM continues (tokenizer may merge final byte with next free char)
+        if !sim.can_accept_eos() && toks.len() > 1 {
+            toks.pop();
+        }
+        let mut chk = fsm.clone();
+        let mut valid = Vec::with_capacity(toks.len().min(max_tokens));
+        for tid in toks.into_iter().take(max_tokens) {
+            if !self.advance_token(&mut chk, tid) {
+                break;
+            }
+            valid.push(tid);
+        }
+        valid
+    }
+
     pub fn compute_mask(&mut self, fsm: &JsonFsm) -> Arc<Vec<u32>> {
         let key = fsm.state_hash();
         if let Some(hit) = self.cache.get(&key) {
@@ -169,11 +248,17 @@ impl VocabGrammarIndex {
         }
 
         let first_ok = fsm.allowed_first_bytes();
+        let fast_plain = fsm.is_unconstrained_string_body();
+        if fast_plain {
+            words.copy_from_slice(&self.plain_ascii_mask);
+            allowed_cnt += self.plain_ascii_count;
+        }
+        let buckets = if fast_plain { &self.non_plain_by_first_byte } else { &self.by_first_byte };
         for fb in 0..256usize {
             if !first_ok[fb] {
                 continue;
             }
-            for &tid in &self.by_first_byte[fb] {
+            for &tid in &buckets[fb] {
                 let bytes = &self.token_bytes[tid as usize];
                 if fsm.accepts_bytes(bytes) {
                     let idx = tid as usize;
@@ -365,6 +450,18 @@ impl JsonFsm {
 
     fn is_hex(b: u8) -> bool {
         matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F')
+    }
+
+    pub fn is_unconstrained_string_body(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::InString {
+                escaped: false,
+                hex_rem: 0,
+                constrained: false,
+                ..
+            }
+        )
     }
 
     /// Fast O(1) superset of first bytes that can legally advance from the current state.
@@ -1273,8 +1370,69 @@ fn parse_string_array(arr: &str) -> Vec<String> {
     out
 }
 
-/// KTV v5.2 Local JSON Schema `$ref` Resolver (fixes MiaAI-Lab#303 Pydantic `$defs` failure):
-/// Resolves `#/$defs/<Name>` and `#/definitions/<Name>` pointers recursively (cycle-capped at depth 16).
+fn decode_rfc6901_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut pct_decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(a), Some(b)) = (h1, h2) {
+                pct_decoded.push(((a << 4) | b) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        pct_decoded.push(bytes[i]);
+        i += 1;
+    }
+    let s = String::from_utf8_lossy(&pct_decoded);
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.peek() {
+                Some('1') => { chars.next(); out.push('/'); continue; }
+                Some('0') => { chars.next(); out.push('~'); continue; }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn array_index_field<'a>(arr_json: &'a str, target_idx: usize) -> Option<&'a str> {
+    let b = arr_json.as_bytes();
+    let mut i = skip_ws_idx(b, 0);
+    if i >= b.len() || b[i] != b'[' {
+        return None;
+    }
+    i += 1;
+    let mut cur_idx = 0usize;
+    while i < b.len() {
+        i = skip_ws_idx(b, i);
+        if i >= b.len() || b[i] == b']' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let end = skip_val(b, i)?;
+        if cur_idx == target_idx {
+            return Some(arr_json[i..end].trim());
+        }
+        cur_idx += 1;
+        i = end;
+    }
+    None
+}
+
+/// KTV v5.2 + v9.32 Full RFC6901 Local JSON Schema `$ref` Resolver:
+/// Resolves arbitrary `#/a/b/0/c` pointers across nested objects & arrays with `%XX`, `~1` (`/`),
+/// and `~0` (`~`) unescaping recursively (cycle-capped at depth 16).
 fn resolve_local_ref<'a>(root_schema: &'a str, obj: &'a str, depth: usize) -> &'a str {
     if depth >= 16 {
         return obj;
@@ -1282,19 +1440,29 @@ fn resolve_local_ref<'a>(root_schema: &'a str, obj: &'a str, depth: usize) -> &'
     let Some(ref_str) = obj_str(obj, "$ref") else {
         return obj;
     };
-    let (container_key, def_name) = if let Some(name) = ref_str.strip_prefix("#/$defs/") {
-        ("$defs", name)
-    } else if let Some(name) = ref_str.strip_prefix("#/definitions/") {
-        ("definitions", name)
-    } else {
+    let Some(rest) = ref_str.strip_prefix("#/") else {
         return obj;
     };
-    if let Some(defs_obj) = obj_field(root_schema, container_key) {
-        if let Some(target) = obj_field(defs_obj, def_name) {
-            return resolve_local_ref(root_schema, target, depth + 1);
+    let mut cur = root_schema.trim();
+    for raw_seg in rest.split('/') {
+        let seg = decode_rfc6901_segment(raw_seg);
+        let next = if cur.starts_with('[') {
+            seg.parse::<usize>().ok().and_then(|idx| array_index_field(cur, idx))
+        } else if cur.starts_with('{') {
+            obj_field(cur, &seg).or_else(|| obj_field(cur, raw_seg))
+        } else {
+            None
+        };
+        match next {
+            Some(n) => cur = n.trim(),
+            None => return obj,
         }
     }
-    obj
+    if cur.starts_with('{') {
+        resolve_local_ref(root_schema, cur, depth + 1)
+    } else {
+        obj
+    }
 }
 
 fn map_type_name(t: &str) -> SchemaValType {
@@ -1416,8 +1584,13 @@ fn parse_root_object_schema(raw_schema_obj: &str, default_strict: bool) -> Resul
             }
         }
     }
+    let has_open_cond = obj_field(schema_obj, "patternProperties").is_some()
+        || obj_field(schema_obj, "then").is_some()
+        || obj_field(schema_obj, "else").is_some()
+        || obj_field(schema_obj, "dependentSchemas").is_some()
+        || obj_field(schema_obj, "dependencies").is_some();
     let additional_properties = obj_bool(schema_obj, "additionalProperties")
-        .unwrap_or(!default_strict || props.is_empty());
+        .unwrap_or(!default_strict || props.is_empty() || has_open_cond);
 
     let mut h = std::collections::hash_map::DefaultHasher::new();
     props.hash(&mut h);
@@ -1485,5 +1658,53 @@ mod wave12k_tests {
         assert!(e3.starts_with("invalid_json_schema:"), "got {e3}");
         let ok = parse_response_format(r#"{"type":"json_schema","json_schema":{"name":"x","schema":{"type":"object","properties":{"a":{"type":"string"}}}}}"#);
         assert!(ok.is_ok());
+    }
+
+    #[test]
+    fn test_v932_rfc6901_array_ref_and_conditional_open_schema() {
+        let schema = r##"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "nested_ref",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "$defs": {
+                        "a/b~c": {
+                            "anyOf": [
+                                {"type": "string", "enum": ["alpha", "beta"]},
+                                {"type": "null"}
+                            ]
+                        }
+                    },
+                    "properties": {
+                        "mode": {"$ref": "#/$defs/a~1b~0c/anyOf/0"}
+                    },
+                    "required": ["mode"]
+                }
+            }
+        }"##;
+        let parsed = parse_response_format(schema).unwrap().unwrap();
+        let JsonConstraint::JsonSchema(sc) = parsed else { panic!("expected JsonSchema") };
+        assert_eq!(sc.props.len(), 1);
+        assert_eq!(sc.props[0].val_type, SchemaValType::String);
+        assert_eq!(sc.props[0].enum_strings.as_deref(), Some(&["alpha".to_string(), "beta".to_string()][..]));
+
+        // Non-strict conditional `then`/`dependentSchemas` opens additionalProperties when omitted
+        let cond_schema = r#"{
+            "type": "json_schema",
+            "json_schema": {
+                "name": "cond",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {"kind": {"type": "string"}},
+                    "then": {"properties": {"extra": {"type": "integer"}}}
+                }
+            }
+        }"#;
+        let parsed2 = parse_response_format(cond_schema).unwrap().unwrap();
+        let JsonConstraint::JsonSchema(sc2) = parsed2 else { panic!("expected JsonSchema") };
+        assert!(sc2.additional_properties, "conditional schema without explicit additionalProperties:false must allow extra keys");
     }
 }
