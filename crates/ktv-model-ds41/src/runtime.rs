@@ -568,11 +568,6 @@ extern "C" {
         out_head_ms: *mut c_double,
         out_tok_s: *mut c_double,
     ) -> c_int;
-    fn ktv_rt_set_engram_async_cb(
-        rt: *mut KtvRuntimeHandle,
-        cb: Option<KtvEngramTileFn>,
-        ctx: *mut c_void,
-    );
     fn ktv_rt_set_engram_compact_cb(
         rt: *mut KtvRuntimeHandle,
         cb: Option<KtvEngramCompactFn>,

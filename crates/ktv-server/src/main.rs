@@ -251,6 +251,14 @@ fn peer_socket_alive(stream: &TcpStream) -> bool {
 }
 
 /// KTV v9.21 Short-Period (1..=3 token) Degenerate Character/Token Loop Guard:
+/// KTV v9.33: Unified UTF-8 replacement-char (`\u{FFFD}`) collapse detector shared across `<think>` and visible output.
+fn has_fffd_collapse(tail: &str) -> bool {
+    if tail.len() < 24 {
+        return false;
+    }
+    tail.chars().rev().take(64).filter(|&ch| ch == '\u{FFFD}').count() >= 12
+}
+
 /// Catches Workday-100-style infinite 1..3-token repetition tails (e.g. `aaa...`, `0, 0, 0...`)
 /// outside code blocks before they exhaust long context windows, with zero false positives.
 fn detect_short_period_token_loop(toks: &[u32], min_repeats: usize) -> bool {
@@ -921,12 +929,19 @@ impl ActiveSlot {
 
     fn from_prefilled(
         slot_id: i32,
-        job: ChatJob,
+        mut job: ChatJob,
+        max_seq_len: usize,
         prefix_cached_tokens: usize,
         prefill_ms: f64,
         struct_vocab: Arc<StructVocabMap>,
         numeric_vocab: Arc<NumericDigitVocab>,
     ) -> Self {
+        // KTV v9.33: Clamp max_tokens to exact remaining context room so history allocation,
+        // thinking budget, and speculative decode NEVER overshoot `max_seq_len` or starve visible output!
+        let ctx_room = max_seq_len.saturating_sub(job.prompt_ids.len()).max(1);
+        if job.max_tokens > ctx_room {
+            job.max_tokens = ctx_room;
+        }
         let mut history = Vec::with_capacity(job.prompt_ids.len() + job.max_tokens + 16);
         history.extend_from_slice(&job.prompt_ids);
         // KTV v9.15: Bound SAM + KtvStructuralPredictor seeding to the most recent 64K prompt tokens!
@@ -1104,7 +1119,12 @@ impl ActiveSlot {
                 //    (skipped inside inline `code` spans or <svg/xml> tags -> 0 false positives on SVG/HTML/SQL!)
                 // 3) Bilingual 5-word prose / 8-CJK-char soft-loop guard (>=512 think tokens, outside inline code)
                 let mut loop_hit = false;
-                if !budget_hit && allow_loop_close && self.recent_think_toks.len() >= 96 {
+                // KTV v9.33: Catch UTF-8 replacement-char (`\u{FFFD}`) collapse inside `<think>` immediately
+                // (forces clean `</think>` instead of burning up to 2048 thinking tokens!).
+                if !budget_hit && allow_loop_close && (self.think_toks & 3) == 0 && has_fffd_collapse(&self.emitted_text) {
+                    loop_hit = true;
+                }
+                if !budget_hit && !loop_hit && allow_loop_close && self.recent_think_toks.len() >= 96 {
                     let fence_cnt = self.emitted_text.matches("```").count();
                     if fence_cnt % 2 == 0 {
                         let n = self.recent_think_toks.len();
@@ -1173,16 +1193,8 @@ impl ActiveSlot {
             let in_dsml_tool = vis_tail.rfind("<｜DSML｜").map_or(false, |op| {
                 !vis_tail[op..].contains("</｜DSML｜ calls>") && !vis_tail[op..].contains("</｜DSML｜function_calls>")
             });
-            // KTV v9.28: Runaway UTF-8 replacement-char (`\u{FFFD}`) collapse guard (even inside unclosed DSML/code blocks!)
-            let fffd_collapse = vis_tail.len() >= 24 && (self.generated_count & 3) == 0 && {
-                let mut fffd_cnt = 0usize;
-                for ch in vis_tail.chars().rev().take(64) {
-                    if ch == '\u{FFFD}' {
-                        fffd_cnt += 1;
-                    }
-                }
-                fffd_cnt >= 12
-            };
+            // KTV v9.28 + v9.33: Runaway UTF-8 replacement-char (`\u{FFFD}`) collapse guard (even inside unclosed DSML/code blocks!)
+            let fffd_collapse = (self.generated_count & 3) == 0 && has_fffd_collapse(vis_tail);
             let in_structured = self.grammar.is_some() || in_dsml_tool || (vis_tail.matches("```").count() & 1) == 1;
             if !suppress_emit && (fffd_collapse || self.answer_runaway.observe(*tok, in_structured, self.job.max_tokens)) {
                 self.loop_break = true;
@@ -2021,7 +2033,7 @@ fn spawn_continuous_batch_engine(
                                 for (idx, job) in jobs.into_iter().enumerate() {
                                     let sid = sids[idx];
                                     let mut ft = first_toks[idx];
-                                    let mut slot = ActiveSlot::from_prefilled(sid, job, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                    let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_lens[idx], prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                     let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                         || (slot.history.len() + 1 >= rt.max_seq_len);
                                     if done {
@@ -2041,7 +2053,7 @@ fn spawn_continuous_batch_engine(
                                         let sid = sids[idx];
                                         match rt.prefill_slot_vl_ex(sid, &job.prompt_ids, &[], None, job.lora_scale, &job.params, job.seed) {
                                             Ok((mut ft, cached_len, p_ms, _)) => {
-                                                let mut slot = ActiveSlot::from_prefilled(sid, job, cached_len, p_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                                let mut slot = ActiveSlot::from_prefilled(sid, job, rt.max_seq_len, cached_len, p_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut ft, true)
                                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                                 if done {
@@ -2221,7 +2233,7 @@ fn spawn_continuous_batch_engine(
                         }
                         match rt.prefill_slot_vl_ex(slot_id, &job.prompt_ids, &image_spans, pin_hint, job.lora_scale, &job.params, job.seed) {
                             Ok((mut first_tok, prefix_cached, prefill_ms, _st)) => {
-                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, prefix_cached, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                                let mut slot = ActiveSlot::from_prefilled(slot_id, job, rt.max_seq_len, prefix_cached, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                                 let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                     || (slot.history.len() + 1 >= rt.max_seq_len);
                                 if done {
@@ -2329,7 +2341,7 @@ fn spawn_continuous_batch_engine(
                                 } else { k += 1; }
                             }
                             let prefill_ms = ps.t_prefill.elapsed().as_secs_f64() * 1e3;
-                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
+                            let mut slot = ActiveSlot::from_prefilled(lid, ps.job, rt.max_seq_len, ps.prefix_cached_tokens, prefill_ms, Arc::clone(&struct_vocab), Arc::clone(&numeric_vocab));
                             let done = slot.emit_token(&tokenizer, eos_id, think_close_id, &mut first_tok, true)
                                 || (slot.history.len() + 1 >= rt.max_seq_len);
                             if done {
@@ -4846,12 +4858,12 @@ fn parse_dsml_params_seq(src: &str) -> (Vec<String>, Vec<String>, usize, bool) {
     (pnames, kv_pairs, cur, all_valid)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn extract_dsml_tool_calls_checked(text: &str, offered_tools: &[String]) -> (String, Vec<(String, String)>) {
     extract_dsml_tool_calls_full(text, offered_tools, &[], false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
 fn extract_dsml_tool_calls_ex(
     text: &str,
     offered_tools: &[String],
@@ -5108,36 +5120,10 @@ fn extract_dsml_tool_calls_full(
                     let inv_body = &rb[body_start..body_start + body_len];
                     let raw_span = &rb[ist..body_start + close_end_rel];
                     let next_rb = &rb[body_start + close_end_rel..];
-                    let mut p_cur = 0usize;
-                    let mut kv_pairs = Vec::new();
-                    let mut invoke_valid = true;
-                    while let Some((_, p_kw_end)) = find_dsml_param_open_or_fused(&inv_body[p_cur..]) {
-                        let pa = &inv_body[p_cur + p_kw_end..];
-                        let Some(pgt) = pa.find('>') else { invoke_valid = false; break };
-                        let pattrs = &pa[..pgt];
-                        let pname = extract_dsml_attr(pattrs, "name").unwrap_or("");
-                        let is_str = !extract_dsml_attr(pattrs, "string")
-                            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
-                        let pv_start = &pa[pgt + 1..];
-                        let Some((pen, after_pclose)) = find_structural_param_close(pv_start) else {
-                            invoke_valid = false;
-                            break;
-                        };
-                        let raw_pval = &pv_start[..pen];
-                        if !pname.is_empty() {
-                            if !is_str {
-                                let pval_t = raw_pval.trim();
-                                if is_valid_json_value(pval_t) {
-                                    kv_pairs.push(format!("\"{}\":{}", json_escape(pname), pval_t));
-                                } else {
-                                    kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
-                                }
-                            } else {
-                                kv_pairs.push(format!("\"{}\":\"{}\"", json_escape(pname), json_escape(raw_pval)));
-                            }
-                        }
-                        p_cur += p_kw_end + pgt + 1 + after_pclose;
-                    }
+                    // KTV v9.33: Reuse unified `parse_dsml_params_seq` (eliminates 38 lines of duplicated parser code
+                    // AND gives bare `<｜DSML｜ invoke>` full shorthand-parameter support!).
+                    let (_pnames, kv_pairs, consumed, all_valid) = parse_dsml_params_seq(inv_body);
+                    let invoke_valid = all_valid && inv_body[consumed..].trim().is_empty();
                     if invoke_valid && !fn_name.is_empty() {
                         if let Some(resolved) = resolve_offered(&fn_name) {
                             calls.push((resolved, format!("{{{}}}", kv_pairs.join(","))));
@@ -5364,6 +5350,7 @@ struct KtvStreamDeltaParser {
     stripped_no_tools_block: bool,
     offered_tools: Vec<String>,
     offered_meta: Vec<OfferedToolMeta>,
+    has_apply_patch: bool,
     stripped_open_think: bool,
     in_tool_block: bool,
     truncated_tool_block: bool,
@@ -5388,6 +5375,10 @@ impl KtvStreamDeltaParser {
         offered_tools: Vec<String>,
         offered_meta: Vec<OfferedToolMeta>,
     ) -> Self {
+        let has_apply_patch = offered_meta.iter().any(|t| {
+            let base = t.name.rsplit_once("::").map(|(_, b)| b).unwrap_or(&t.name);
+            base.eq_ignore_ascii_case("apply_patch") && t.props.len() <= 1
+        });
         Self {
             in_thinking: thinking,
             has_tools,
@@ -5398,6 +5389,7 @@ impl KtvStreamDeltaParser {
             stripped_no_tools_block: false,
             offered_tools,
             offered_meta,
+            has_apply_patch,
             stripped_open_think: false,
             in_tool_block: false,
             truncated_tool_block: false,
@@ -5659,9 +5651,21 @@ impl KtvStreamDeltaParser {
                                 .map(|(_, end)| body_start + end)
                         })
                 } else if self.tool_end_tag == "DSML_PARAM" {
-                    find_dsml_close_tag(&self.tool_buf, &["function_calls", "calls"])
-                        .or_else(|| find_dsml_close_tag(&self.tool_buf, &["invoke"]))
-                        .map(|(_, end)| end)
+                    // KTV v9.33: Scope-aware close for bare `<｜DSML｜ parameter>` calls so literal `</｜DSML｜ invoke>`
+                    // inside string parameter values NEVER prematurely splits the tool buffer!
+                    let (_pnames, kv_pairs, consumed, all_valid) = parse_dsml_params_seq(&self.tool_buf);
+                    if all_valid && !kv_pairs.is_empty() {
+                        let rem = &self.tool_buf[consumed..];
+                        let ws = rem.len() - rem.trim_start().len();
+                        find_dsml_close_tag(&rem[ws..], &["function_calls", "calls"])
+                            .or_else(|| find_dsml_close_tag(&rem[ws..], &["invoke"]))
+                            .filter(|(p, _)| *p == 0)
+                            .map(|(_, end)| consumed + ws + end)
+                    } else {
+                        None
+                    }
+                } else if self.tool_end_tag == "APPLY_PATCH" {
+                    self.tool_buf.find("*** End Patch").map(|en| en + "*** End Patch".len())
                 } else {
                     self.tool_buf.find(self.tool_end_tag).map(|en| en + self.tool_end_tag.len())
                 };
@@ -5705,7 +5709,7 @@ impl KtvStreamDeltaParser {
                 }
                 // KTV v5.2 + Wave 12K + v9.11: Unclosed/truncated tool block -> NEVER salvage partial broken tool calls,
                 // but at clean EOS (`!hit_length`) recover strictly closed `<｜DSML｜ invoke>...</｜DSML｜ invoke>` if only `</｜DSML｜ calls>` was omitted!
-                if flush_all || self.tool_buf.len() >= 131_072 {
+                if flush_all || self.tool_buf.len() >= 524_288 {
                     self.truncated_tool_block = true;
                     let blk = std::mem::take(&mut self.tool_buf);
                     let mut recovered_n = 0usize;
@@ -5765,14 +5769,16 @@ impl KtvStreamDeltaParser {
                 let pos_inv = find_dsml_open_tag(&self.pending, &["invoke"], false).map(|(p, _)| p);
                 let pos_param = find_dsml_open_tag(&self.pending, &["parameter"], false).map(|(p, _)| p);
                 let pos_tc = self.pending.find(OPEN_TC);
+                let pos_patch = if self.has_apply_patch { self.pending.find("*** Begin Patch") } else { None };
                 let orph_opt = find_orphan_dsml_close_tag(&self.pending);
                 let mut best_pos = usize::MAX;
-                let mut kind = 0u8; // 1=fence, 2=DSML calls open, 3=TC open, 4=orphan close, 5=bare DSML invoke open, 6=bare DSML param open
+                let mut kind = 0u8; // 1=fence, 2=DSML calls open, 3=TC open, 4=orphan close, 5=bare DSML invoke open, 6=bare DSML param open, 7=raw apply_patch
                 if let Some(p) = fence_pos { if p < best_pos { best_pos = p; kind = 1; } }
                 if let Some(p) = pos_dsml { if p < best_pos { best_pos = p; kind = 2; } }
                 if let Some(p) = pos_inv { if p < best_pos { best_pos = p; kind = 5; } }
                 if let Some(p) = pos_param { if p < best_pos { best_pos = p; kind = 6; } }
                 if let Some(p) = pos_tc { if p < best_pos { best_pos = p; kind = 3; } }
+                if let Some(p) = pos_patch { if p < best_pos { best_pos = p; kind = 7; } }
                 if let Some((p, _)) = orph_opt { if p < best_pos { best_pos = p; kind = 4; } }
 
                 match kind {
@@ -5782,7 +5788,7 @@ impl KtvStreamDeltaParser {
                         self.in_code_fence = true;
                         continue;
                     }
-                    2 | 3 | 5 | 6 => {
+                    2 | 3 | 5 | 6 | 7 => {
                         if best_pos > 0 {
                             let before: String = self.pending.drain(..best_pos).collect();
                             let trimmed = before.trim_end_matches(|c| c == '\n' || c == '\r');
@@ -5799,6 +5805,7 @@ impl KtvStreamDeltaParser {
                             2 => "DSML",
                             5 => "DSML_INVOKE",
                             6 => "DSML_PARAM",
+                            7 => "APPLY_PATCH",
                             _ => CLOSE_TC,
                         };
                         continue;
@@ -5826,7 +5833,10 @@ impl KtvStreamDeltaParser {
                         }
                     }
                 } else {
-                    let hold = Self::dsml_or_tc_trailing_hold(&self.pending).max(Self::suffix_prefix_hold(&self.pending, &["```"]));
+                    let mut hold = Self::dsml_or_tc_trailing_hold(&self.pending).max(Self::suffix_prefix_hold(&self.pending, &["```"]));
+                    if self.has_apply_patch {
+                        hold = hold.max(Self::suffix_prefix_hold(&self.pending, &["*** Begin Patch"]));
+                    }
                     let mut emit_len = self.pending.len().saturating_sub(hold);
                     // KTV v9.25: Hold trailing \r/\n directly before a potential DSML/<tool_call> tag so streaming
                     // tool turns NEVER leak separator blank lines into assistant.content (prevents +2 \n/turn snowball!).
@@ -7414,7 +7424,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.32","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.33","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {
@@ -9217,6 +9227,76 @@ mod wave12k_dsml_tests {
         let (fclean, fcalls) = extract_dsml_tool_calls_full(&fenced, &offered, &meta, true);
         assert!(fcalls.is_empty(), "fenced patch example must not trigger tool call");
         assert!(fclean.contains("*** Begin Patch"));
+
+        // KTV v9.33: Streaming 4-char chunks of raw `*** Begin Patch ... *** End Patch` must emit tool_call with ZERO text leak!
+        let mut sp = KtvStreamDeltaParser::with_meta(false, true, false, offered.clone(), meta.clone());
+        let mut stcs = Vec::new();
+        let mut stxt = String::new();
+        let rchars: Vec<char> = raw_patch.chars().collect();
+        for ch in rchars.chunks(4) {
+            let piece: String = ch.iter().collect();
+            for d in sp.push(&piece) {
+                match d {
+                    StreamDelta::ToolCall { name, arguments, .. } => stcs.push((name, arguments)),
+                    StreamDelta::Content(c) => stxt.push_str(&c),
+                    StreamDelta::Reasoning(_) => {}
+                }
+            }
+        }
+        for d in sp.finish_with_length(false) {
+            match d {
+                StreamDelta::ToolCall { name, arguments, .. } => stcs.push((name, arguments)),
+                StreamDelta::Content(c) => stxt.push_str(&c),
+                StreamDelta::Reasoning(_) => {}
+            }
+        }
+        assert!(stxt.trim().is_empty(), "streaming raw patch must not leak: {stxt:?}");
+        assert_eq!(stcs.len(), 1);
+        assert_eq!(stcs[0].0, "apply_patch");
+
+        // KTV v9.33: Bare `<｜DSML｜ invoke>` with shorthand param + scope-aware `DSML_PARAM` containing literal `</｜DSML｜ invoke>`!
+        let bare_sh = "<｜DSML｜ invoke name=\"apply_patch\">\n<｜DSML｜ input=\"*** Begin Patch\n*** End Patch</｜DSML｜ parameter>\n</｜DSML｜ invoke>";
+        let (bclean, bcalls) = extract_dsml_tool_calls_full(bare_sh, &offered, &meta, true);
+        assert!(bclean.is_empty(), "bare shorthand invoke must not leak: {bclean:?}");
+        assert_eq!(bcalls.len(), 1);
+        assert_eq!(bcalls[0].0, "apply_patch");
+
+        let pwsh_meta = vec![OfferedToolMeta {
+            name: "pwsh".to_string(),
+            props: vec!["description".to_string(), "command".to_string()],
+            required: vec!["command".to_string()],
+        }];
+        let tricky_param = concat!(
+            "<｜DSML｜ parameter name=\"description\" string=\"true\">Check literal </｜DSML｜ invoke> tag</｜DSML｜ parameter>\n",
+            "<｜DSML｜ parameter name=\"command\" string=\"true\">echo ok</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>"
+        );
+        let mut tp = KtvStreamDeltaParser::with_meta(false, true, false, vec!["pwsh".to_string()], pwsh_meta);
+        let mut ttcs = Vec::new();
+        let mut ttxt = String::new();
+        for ch in tricky_param.chars().collect::<Vec<_>>().chunks(7) {
+            let piece: String = ch.iter().collect();
+            for d in tp.push(&piece) {
+                match d {
+                    StreamDelta::ToolCall { name, arguments, .. } => ttcs.push((name, arguments)),
+                    StreamDelta::Content(c) => ttxt.push_str(&c),
+                    StreamDelta::Reasoning(_) => {}
+                }
+            }
+        }
+        for d in tp.finish_with_length(false) {
+            match d {
+                StreamDelta::ToolCall { name, arguments, .. } => ttcs.push((name, arguments)),
+                StreamDelta::Content(c) => ttxt.push_str(&c),
+                StreamDelta::Reasoning(_) => {}
+            }
+        }
+        assert!(ttxt.trim().is_empty(), "scope-aware DSML_PARAM must not split on literal tag: {ttxt:?}");
+        assert_eq!(ttcs.len(), 1);
+        assert_eq!(ttcs[0].0, "pwsh");
+        assert!(ttcs[0].1.contains("echo ok"));
+        assert!(has_fffd_collapse(&"\u{FFFD}".repeat(16)));
+        assert!(!has_fffd_collapse("Normal UTF-8 中文 text with 1 \u{FFFD} char"));
     }
 
     #[test]

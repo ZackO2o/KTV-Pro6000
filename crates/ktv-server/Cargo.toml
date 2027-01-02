@@ -2,6 +2,8 @@
 name = "ktv-server"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+authors.workspace = true
 
 [dependencies]
 ktv-core = { path = "../ktv-core" }

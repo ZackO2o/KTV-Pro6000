@@ -1484,7 +1484,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 headers_sent = True
                 self.wfile.write(data)
-                diag = f"ntools={ntools} th={th_tag} tc={ns_tc} cc={ns_cc} rc={ns_rc}" + (f" sc={ns_sc}" if ns_sc else "")
+                diag = f"ntools={ntools} th={th_tag} tc={ns_tc} cc={ns_cc} rc={ns_rc}" + (f" sc={ns_sc}" if ns_sc else "") + (f" {lg_tag}" if lg_tag else "")
                 _log_access(cip, "/v1/chat/completions", resp.status, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin=fin, t0=t0, extra=diag)
                 return
 
@@ -1659,8 +1659,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         req_model = req.get("model") or self.server.default_model
         oai_req = anthropic_to_openai(req, self.server.default_model)
         reorder_tool_results_openai(oai_req["messages"])
-        if len(oai_req["messages"]) >= 3:
-            apply_cross_turn_loop_guard(oai_req["messages"], oai_req)
+        lg_tag = apply_cross_turn_loop_guard(oai_req["messages"], oai_req) if len(oai_req["messages"]) >= 3 else ""
         tc_err = validate_tool_choice_openai(oai_req)
         if tc_err:
             self._send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": tc_err}})
@@ -1790,6 +1789,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             tool_blocks: dict[int, dict] = {}
             finish_reason = None
             final_usage = {}
+            c_guard = DsmlStreamGuard()
+            r_guard = DsmlStreamGuard()
 
             def close_current_block():
                 nonlocal cur_kind, cur_idx
@@ -1836,7 +1837,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if r_tok:
                     if ttft_ms is None:
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
-                    r_tok = sanitize_dsml(r_tok)
+                    r_tok = r_guard.feed(r_tok)
                     if r_tok:
                         if cur_kind != "thinking":
                             close_current_block()
@@ -1860,7 +1861,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 if c_tok:
                     if ttft_ms is None:
                         ttft_ms = (time.perf_counter() - t0) * 1000.0
-                    c_tok = sanitize_dsml(c_tok)
+                    c_tok = c_guard.feed(c_tok)
                     if c_tok:
                         if cur_kind != "text":
                             close_current_block()
@@ -1909,6 +1910,42 @@ class GatewayHandler(BaseHTTPRequestHandler):
                             "delta": {"type": "input_json_delta", "partial_json": arg_part},
                         })
 
+            rem_r = r_guard.flush()
+            if rem_r:
+                if cur_kind != "thinking":
+                    close_current_block()
+                    cur_kind = "thinking"
+                    cur_idx = next_block_idx
+                    next_block_idx += 1
+                    thinking_buf = []
+                    self._write_anthropic_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": cur_idx,
+                        "content_block": {"type": "thinking", "thinking": ""},
+                    })
+                thinking_buf.append(rem_r)
+                self._write_anthropic_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": cur_idx,
+                    "delta": {"type": "thinking_delta", "thinking": rem_r},
+                })
+            rem_c = c_guard.flush()
+            if rem_c:
+                if cur_kind != "text":
+                    close_current_block()
+                    cur_kind = "text"
+                    cur_idx = next_block_idx
+                    next_block_idx += 1
+                    self._write_anthropic_event("content_block_start", {
+                        "type": "content_block_start",
+                        "index": cur_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                self._write_anthropic_event("content_block_delta", {
+                    "type": "content_block_delta",
+                    "index": cur_idx,
+                    "delta": {"type": "text_delta", "text": rem_c},
+                })
             close_current_block()
             for slot in tool_blocks.values():
                 if slot["id"] and slot["name"]:
@@ -1932,7 +1969,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 "usage": delta_usage,
             })
             self._write_anthropic_event("message_stop", {"type": "message_stop"})
-            _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0, extra=rx_tag)
+            anth_extra = " ".join(x for x in (lg_tag, rx_tag) if x)
+            _log_access(cip, "/v1/messages", 200, 1, pt=ptok, cached=cached, ct=ct, rtok=rtok, fin=sr_out, ttft_ms=ttft_ms, t0=t0, extra=anth_extra)
         except (BrokenPipeError, ConnectionResetError):
             _log_access(cip, "/v1/messages", 499, int(is_stream), pt=pt, cached=cached, ct=ct, rtok=rtok, fin="client_abort", ttft_ms=ttft_ms, t0=t0)
         except (http.client.HTTPException, OSError, TimeoutError) as exc:
