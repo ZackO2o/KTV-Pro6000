@@ -2337,7 +2337,9 @@ fn spawn_continuous_batch_engine(
                                 s.struct_pred.push(dt);
                                 if finished { break; }
                             }
-                            spec_mem.record_tail(&s.history, acc);
+                            if !s.numerical_fault && !s.loop_break && !s.answer_runaway.spiral_damping {
+                                spec_mem.record_tail(&s.history, acc);
+                            }
                             if !finished {
                                 let mut cand = toks[acc - 1];
                                 finished = s.emit_token(&tokenizer, eos_id, think_close_id, &mut cand, true)
@@ -2352,7 +2354,7 @@ fn spawn_continuous_batch_engine(
                     }
                     if finished {
                         let slot = active.pop().unwrap();
-                        if !slot.numerical_fault {
+                        if !slot.numerical_fault && !slot.loop_break && !slot.answer_runaway.spiral_damping {
                             spec_mem.record_slice(&slot.history);
                         }
                         if slot.numerical_fault {
@@ -2598,7 +2600,9 @@ fn spawn_continuous_batch_engine(
                                     s.struct_pred.push(dt);
                                     if done { break; }
                                 }
-                                spec_mem.record_tail(&s.history, acc);
+                                if !s.numerical_fault && !s.loop_break && !s.answer_runaway.spiral_damping {
+                                    spec_mem.record_tail(&s.history, acc);
+                                }
                                 if !done {
                                     let mut cand = toks[acc - 1];
                                     done = s.emit_token(&tokenizer, eos_id, think_close_id, &mut cand, true)
@@ -2611,7 +2615,7 @@ fn spawn_continuous_batch_engine(
                             }
                             for idx in to_remove.into_iter().rev() {
                                 let slot = active.swap_remove(idx);
-                                if !slot.numerical_fault {
+                                if !slot.numerical_fault && !slot.loop_break && !slot.answer_runaway.spiral_damping {
                                     spec_mem.record_slice(&slot.history);
                                 }
                                 if slot.numerical_fault {
@@ -6950,7 +6954,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             write_json(&mut stream, "200 OK", &resp);
         }
         ("GET", "/version") => {
-            write_json(&mut stream, "200 OK", r#"{"version":"9.28","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
+            write_json(&mut stream, "200 OK", r#"{"version":"9.29","engine":"ktv","model":"deepseek-v4.1-flash-1214"}"#);
         }
         ("GET", "/metrics") => {
             let (present, total, hot_e, cold_e) = match &state.engine.placement {

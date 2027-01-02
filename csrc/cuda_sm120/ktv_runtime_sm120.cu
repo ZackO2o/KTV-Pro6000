@@ -17124,15 +17124,27 @@ static inline bool cow_detach_writable_pages(KtvRuntime* rt, int slot_id, int st
     int first_pg = start_pos / KV_PAGE_TOKENS;
     int last_pg = (start_pos + count - 1) / KV_PAGE_TOKENS;
     auto& pages = rt->slot_pages[slot_id];
+    /* KTV v9.29: Atomic all-or-nothing pre-check so partial page-table / refcnt mutation can never happen under KV pressure! */
+    int need_detach = 0;
+    for (int p = first_pg; p <= last_pg && p < (int)pages.size(); ++p) {
+        int32_t old_pp = pages[(size_t)p];
+        if (old_pp >= 0 && old_pp < rt->pool_pages && rt->page_refcnt[(size_t)old_pp] > 1) {
+            need_detach++;
+        }
+    }
+    if (need_detach == 0) return true;
+    if ((int)rt->free_page_stack.size() < need_detach) return false;
+
     const size_t cw_pg = (size_t)KV_PAGE_SLOTS * 256;
     const size_t cs_pg = (size_t)KV_PAGE_SLOTS * 32;
     const size_t iw_pg = (size_t)KV_PAGE_SLOTS * 64;
     const size_t is_pg = (size_t)KV_PAGE_SLOTS * 4;
     bool changed = false;
+    bool copy_ok = true;
     for (int p = first_pg; p <= last_pg && p < (int)pages.size(); ++p) {
         int32_t old_pp = pages[(size_t)p];
         if (rt->page_refcnt[(size_t)old_pp] > 1) {
-            if (rt->free_page_stack.empty()) return false;
+            if (rt->free_page_stack.empty()) { copy_ok = false; break; }
             int32_t new_pp = rt->free_page_stack.back();
             rt->free_page_stack.pop_back();
             cudaError_t e0 = cudaMemcpyAsync(rt->d_kv_pool_comp_w + (size_t)new_pp * cw_pg, rt->d_kv_pool_comp_w + (size_t)old_pp * cw_pg, cw_pg, cudaMemcpyDeviceToDevice, 0);
@@ -17141,7 +17153,8 @@ static inline bool cow_detach_writable_pages(KtvRuntime* rt, int slot_id, int st
             cudaError_t e3 = cudaMemcpyAsync(rt->d_kv_pool_idx_s  + (size_t)new_pp * is_pg, rt->d_kv_pool_idx_s  + (size_t)old_pp * is_pg, is_pg, cudaMemcpyDeviceToDevice, 0);
             if (e0 != cudaSuccess || e1 != cudaSuccess || e2 != cudaSuccess || e3 != cudaSuccess) {
                 rt->free_page_stack.push_back(new_pp);
-                return false;
+                copy_ok = false;
+                break;
             }
             if (rt->tp2_attn_enabled && rt->d1_kv_pool_comp_w && rt->d1_kv_pool_comp_s) {
                 cudaSetDevice(1);
@@ -17176,7 +17189,7 @@ static inline bool cow_detach_writable_pages(KtvRuntime* rt, int slot_id, int st
             cudaSetDevice(0);
         }
     }
-    return true;
+    return copy_ok;
 }
 
 static inline int32_t* slot_page_table_ptr(KtvRuntime* rt, int slot_id) {
@@ -18681,7 +18694,7 @@ KtvRuntime* ktv_rt_create(
             cudaMalloc(&rt->d1_p2p_flag, 64); cudaMemset(rt->d1_p2p_flag, 0, 64);
             cudaMalloc(&rt->d1_p2p_seq,  64); cudaMemset(rt->d1_p2p_seq,  0, 64);
             cudaMalloc(&rt->d1_peer_attn_in, (size_t)KTV_MAX_SPEC_TOKENS * (DS_Q_LORA + DS_HEAD_DIM) * sizeof(float));
-            cudaMalloc(&rt->d1_peer_moe_in,  (size_t)KTV_MAX_SPEC_TOKENS * (DS_HIDDEN * 2 + 128));
+            cudaMalloc(&rt->d1_peer_moe_in,  (size_t)MAX_MS_TOKENS * (DS_HIDDEN * 2 + 128));
             cudaMalloc(&rt->d_gpu1_route_ids, (size_t)KTV_MAX_SPEC_TOKENS * DS_TOP_K * sizeof(uint16_t));
             cudaMalloc(&rt->d_gpu1_route_cpu, (size_t)KTV_MAX_SPEC_TOKENS * DS_TOP_K * sizeof(uint8_t));
             cudaMalloc(&rt->d_gpu1_route_w,   (size_t)KTV_MAX_SPEC_TOKENS * DS_TOP_K * sizeof(float));
@@ -26987,6 +27000,7 @@ int ktv_rt_dspark_draft_multi_slot(
         int act_n = (int)act_orig.size();
         if (act_n <= 0) return 0;
         int total_B = act_n * B;
+        if (act_n > MAX_KV_SLOTS || total_B > MAX_MS_TOKENS) return -2;
         int max_steps = 1;
         for (int a = 0; a < act_n; ++a) {
             int md = max_drafts_per_slot ? max_drafts_per_slot[act_orig[a]] : B;
@@ -26995,14 +27009,15 @@ int ktv_rt_dspark_draft_multi_slot(
         }
         if (max_steps > B) max_steps = B;
 
+        /* KTV v9.29: Generous disjoint slices inside 28*MAX_MS_TOKENS h_ms_meta_pin (h_pos gets full MAX_MS_TOKENS=256!) */
         int32_t*  h_sids     = rt->h_ms_meta_pin + 0;
         int32_t*  h_seeded   = rt->h_ms_meta_pin + 32;
         int32_t*  h_orig     = rt->h_ms_meta_pin + 64;
-        int32_t*  h_pos      = rt->h_ms_meta_pin + 96;
-        float*    h_temps    = (float*)(rt->h_ms_meta_pin + 256);
-        uint64_t* h_seeds    = (uint64_t*)(rt->h_ms_meta_pin + 288);
-        uint32_t* h_seed_tok = (uint32_t*)(rt->h_ms_meta_pin + 352);
-        int32_t*  h_apos_all = rt->h_ms_meta_pin + 384;
+        int32_t*  h_pos      = rt->h_ms_meta_pin + 128;
+        float*    h_temps    = (float*)(rt->h_ms_meta_pin + 384);
+        uint64_t* h_seeds    = (uint64_t*)(rt->h_ms_meta_pin + 416);
+        uint32_t* h_seed_tok = (uint32_t*)(rt->h_ms_meta_pin + 480);
+        int32_t*  h_apos_all = rt->h_ms_meta_pin + 512;
 
         uint16_t* h_bf_ms = (uint16_t*)rt->h_embed_tmp;
         for (int a = 0; a < act_n; ++a) {
@@ -30477,6 +30492,15 @@ int ktv_rt_decode_multi_slot_spec(
         total_M += w;
     }
 
+    /* KTV v9.29: Populate pinned h_smeta4 ONCE before the 40-layer loop (zero cross-layer host overwrite while DMA is in flight!) */
+    int32_t* h_smeta4_step = rt->h_ms_meta_pin + 11 * MAX_MS_TOKENS;
+    for (int s = 0; s < num_slots; ++s) {
+        h_smeta4_step[s * 4 + 0] = slot_ids[s];
+        h_smeta4_step[s * 4 + 1] = slot_tok_base[s];
+        h_smeta4_step[s * 4 + 2] = slot_widths[s];
+        h_smeta4_step[s * 4 + 3] = slot_start_pos[s];
+    }
+
     double t_start = now_ms();
     rt->global_step_id++;
     if (rt->global_step_id >= rt->hot_profile_last_saved_step + 300ULL) {
@@ -31038,15 +31062,8 @@ int ktv_rt_decode_multi_slot_spec(
                     /* KTV v9.0b: 1-Launch Multi-Slot Ratio-2 CSA2 Compressor + Backup (kills ~3,700 host launches/step on C=16!) */
                     run_bf16_linear(rt, lg.comp_wkv, rt->d_xnorm, rt->d_comp_pair_kv, total_M, DS_HEAD_DIM, DS_HIDDEN);
                     run_bf16_linear(rt, lg.comp_wgate, rt->d_xnorm, rt->d_comp_pair_sc, total_M, DS_HEAD_DIM, DS_HIDDEN);
-                    int32_t* h_smeta4 = rt->h_ms_meta_pin + 11 * MAX_MS_TOKENS;
-                    for (int s = 0; s < num_slots; ++s) {
-                        h_smeta4[s * 4 + 0] = slot_ids[s];
-                        h_smeta4[s * 4 + 1] = slot_tok_base[s];
-                        h_smeta4[s * 4 + 2] = slot_widths[s];
-                        h_smeta4[s * 4 + 3] = slot_start_pos[s];
-                    }
                     int32_t* d_smeta4 = rt->d_ms_exp_toks + 4 * MAX_MS_TOKENS;
-                    cudaMemcpyAsync(d_smeta4, h_smeta4, (size_t)num_slots * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, 0);
+                    cudaMemcpyAsync(d_smeta4, h_smeta4_step, (size_t)num_slots * 4 * sizeof(int32_t), cudaMemcpyHostToDevice, 0);
                     k_ms_compress_pool2_ratio2_batch<<<num_slots, 256>>>(
                         rt->d_comp_kv_state, rt->d_comp_sc_state,
                         rt->d_ms_comp_kv_bak, rt->d_ms_comp_sc_bak,
@@ -33144,22 +33161,23 @@ int ktv_rt_cow_clone_prefix(KtvRuntime* rt, int dst_slot_id, int pin_id) {
     for (int32_t pp : pin.pages) {
         rt->page_refcnt[(size_t)pp]++;
     }
-    if (cudaMemcpyAsync(
+    /* KTV v9.29: Synchronous H2D for pageable pin.pages (0 UAF if unpinned immediately) + strict cross-GPU event sync for d1_win_kv_bf16! */
+    if (cudaMemcpy(
             rt->d_page_tables + (size_t)dst_slot_id * rt->max_pages_per_seq,
             pin.pages.data(),
             pin.pages.size() * sizeof(int32_t),
-            cudaMemcpyHostToDevice, 0
+            cudaMemcpyHostToDevice
         ) != cudaSuccess) {
         ktv_rt_slot_reset(rt, dst_slot_id);
         return -2;
     }
     if (rt->tp2_attn_enabled && rt->d1_page_tables) {
         cudaSetDevice(1);
-        cudaMemcpyAsync(
+        cudaMemcpy(
             rt->d1_page_tables + (size_t)dst_slot_id * rt->max_pages_per_seq,
             pin.pages.data(),
             pin.pages.size() * sizeof(int32_t),
-            cudaMemcpyHostToDevice, rt->gpu1_stream
+            cudaMemcpyHostToDevice
         );
         cudaSetDevice(0);
     }
@@ -33173,6 +33191,10 @@ int ktv_rt_cow_clone_prefix(KtvRuntime* rt, int dst_slot_id, int pin_id) {
     }
     if (rt->tp2_attn_enabled && rt->d1_win_kv_bf16) {
         cudaMemcpyPeerAsync(slot_win_kv_ptr_g1(rt, dst_slot_id, 0), 1, pin.d_win_kv, 0, win_b, 0);
+        cudaEventRecord(rt->ev_g0_kv_sync, 0);
+        cudaSetDevice(1);
+        cudaStreamWaitEvent(rt->gpu1_stream, rt->ev_g0_kv_sync, 0);
+        cudaSetDevice(0);
     }
     if (cudaMemcpyAsync(slot_comp_kv_state_ptr(rt, dst_slot_id, 0), pin.d_comp_kv_st, st_b, cudaMemcpyDeviceToDevice, 0) != cudaSuccess) {
         ktv_rt_slot_reset(rt, dst_slot_id);
